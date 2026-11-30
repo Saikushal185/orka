@@ -145,6 +145,89 @@ pub fn reconcile(db: &Connection, project: &str) -> Result<()> {
         db.execute("DELETE FROM outbox WHERE project=? AND path=? AND id=? AND json_extract(value,'$.contextDraft')=?",
             params![project,QUEUE_PATH,id,frozen["contextDraft"].as_str()]).map_err(|e|e.to_string())?;
     }
+    // Old manual suggestions recorded the frozen submission, then posted it
+    // inline without an outbox row. A crash after sending leaves this shape.
+    let inline = db::rows(db,
+       "SELECT value FROM drafts d WHERE project=? AND json_extract(value,'$.status')='dismissed'
+        AND json_extract(value,'$.dismissalReason')='source_replaced' AND json_extract(value,'$.resource.kind')='memory'
+        AND json_extract(value,'$.requestId')=json_extract(value,'$.submission.id') AND json_extract(value,'$.submission.projectId')=project
+        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.project=d.project AND o.id=json_extract(d.value,'$.requestId'))
+        AND NOT EXISTS (SELECT 1 FROM json_each(d.value,'$.retiredMemoryUploads') h WHERE h.key=json_extract(d.value,'$.requestId'))",
+        &[&project])?;
+    for mut draft in inline {
+        if !learned(&draft["resource"]) {
+            continue;
+        }
+        let id = draft["requestId"]
+            .as_str()
+            .ok_or("Missing request ID")?
+            .to_owned();
+        let target = draft["submission"]["resource"]["resourceId"]
+            .as_str()
+            .ok_or("Missing memory target")?
+            .to_owned();
+        draft["retiredMemoryUploads"][&id] =
+            json!({"change":draft["submission"],"status":"unknown"});
+        db::upsert(
+            db,
+            "drafts",
+            draft["id"].as_str().ok_or("Missing draft")?,
+            project,
+            &draft,
+        )?;
+        hold_legacy_successors(db, project, &target)?;
+    }
+    Ok(())
+}
+
+/// Older desktops could have already frozen the successor of a manual submission
+/// with a lost response. Preserve both IDs for reconciliation before sharing again.
+fn hold_legacy_successors(db: &Connection, project: &str, target: &str) -> Result<()> {
+    let rows = db::rows(db,
+        "SELECT json_object('draft',json(d.value),'queued',json(o.value),'error',o.error)
+         FROM drafts d LEFT JOIN outbox o ON o.id=json_extract(d.value,'$.requestId') AND o.project=d.project
+           AND o.path=? AND json_extract(o.value,'$.contextDraft')=d.id AND json_extract(o.value,'$.id')=o.id
+         WHERE d.project=? AND json_extract(d.value,'$.status')='local'
+           AND json_extract(d.value,'$.requestId')=json_extract(d.value,'$.submission.id')
+           AND json_extract(d.value,'$.submission.projectId')=d.project
+           AND json_extract(d.value,'$.submission.resource.resourceId')=?",
+        &[&QUEUE_PATH, &project, &target])?;
+    for row in rows {
+        let mut draft = row["draft"].clone();
+        if !learned(&draft["resource"]) {
+            continue;
+        }
+        let automatic =
+            draft["automaticSharing"] == true && row["queued"]["reviewRequired"] != true;
+        let id = draft["requestId"]
+            .as_str()
+            .ok_or("Missing request ID")?
+            .to_owned();
+        let change = if row["queued"].is_object() {
+            &row["queued"]
+        } else {
+            &draft["submission"]
+        };
+        let status = if unsent(&draft, &id) || row["error"] == CONTEXT_LIMIT {
+            "retired"
+        } else {
+            "unknown"
+        };
+        draft["retiredMemoryUploads"][&id] = json!({"change":change,"status":status});
+        draft["automaticSharing"] = json!(false);
+        draft["conflictReview"] = json!(true);
+        draft["memoryUploadReview"] = json!(automatic);
+        for field in ["submission", "requestId", "request", "unsentMemory"] {
+            draft
+                .as_object_mut()
+                .ok_or("Invalid memory draft")?
+                .remove(field);
+        }
+        let draft_id = draft["id"].as_str().ok_or("Missing draft")?;
+        db::upsert(db, "drafts", draft_id, project, &draft)?;
+        db.execute("DELETE FROM outbox WHERE project=? AND path=? AND id=? AND json_extract(value,'$.contextDraft')=?",
+            params![project,QUEUE_PATH,id,draft_id]).map_err(|e|e.to_string())?;
+    }
     Ok(())
 }
 

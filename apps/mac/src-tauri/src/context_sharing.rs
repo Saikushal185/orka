@@ -252,10 +252,15 @@ pub fn publication_id(db: &Connection, project: &str, resource: &Value) -> Resul
     let original = resource["resourceId"].as_str().ok_or("Missing resource")?;
     if resource["kind"] == "memory" && resource["source"] != "shared" {
         // Reuse earlier promotions, including requests created before automatic sharing.
-        let previous = db::rows(db, "SELECT value FROM drafts WHERE project=? AND json_extract(value,'$.resource.resourceId')=? AND json_extract(value,'$.submission.resource.resourceId') IS NOT NULL ORDER BY rowid LIMIT 1", &[&project, &original])?;
+        let previous = db::rows(db,
+            "SELECT json_object('id',coalesce(json_extract(d.value,'$.submission.resource.resourceId'),
+                (SELECT json_extract(h.value,'$.change.resource.resourceId') FROM json_each(d.value,'$.retiredMemoryUploads') h
+                 WHERE json_extract(h.value,'$.change.projectId')=d.project LIMIT 1))) AS target
+             FROM drafts d WHERE d.project=? AND json_extract(d.value,'$.resource.resourceId')=?
+               AND json_extract(target,'$.id') IS NOT NULL ORDER BY d.rowid LIMIT 1", &[&project,&original])?;
         return Ok(previous
             .first()
-            .and_then(|draft| draft["submission"]["resource"]["resourceId"].as_str())
+            .and_then(|row| row["id"].as_str())
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 Uuid::new_v5(
@@ -617,6 +622,37 @@ pub(crate) fn queue_in(
     Ok(json!({"status":"queued"}))
 }
 
+/// A user's explicit suggestion must stay a suggestion on retry, including if
+/// permissions or the local source change while the response is outstanding.
+pub fn queue_memory_suggestion(db: &Connection, project: &Value, draft_id: &str) -> Result<Value> {
+    let project_id = project["id"].as_str().ok_or("Missing project")?;
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let prior = db::rows(&tx,"SELECT value FROM outbox WHERE project=? AND path=? AND json_extract(value,'$.contextDraft')=?",
+        &[&project_id,&QUEUE_PATH,&draft_id])?;
+    if prior.iter().any(|q| q["reviewRequired"] != true) {
+        return Err(
+            "This memory already has a queued publication. Sync before submitting a suggestion."
+                .into(),
+        );
+    }
+    let result = queue_in(&tx, project, draft_id, false)?;
+    if result["status"] != "queued" {
+        return Err("Review the current memory before submitting this suggestion.".into());
+    }
+    let mut row=db::rows(&tx,"SELECT json_object('id',o.id,'project',o.project,'path',o.path,'value',json(o.value)) FROM outbox o JOIN drafts d ON d.project=o.project AND d.id=json_extract(o.value,'$.contextDraft')
+       WHERE d.id=? AND o.project=? AND o.path=? AND o.id=json_extract(d.value,'$.requestId')",
+       &[&draft_id,&project_id,&QUEUE_PATH])?.into_iter().next().ok_or("A previous memory change is awaiting sync or review.")?;
+    row["value"]["reviewRequired"] = json!(true);
+    tx.execute(
+        "UPDATE outbox SET value=? WHERE project=? AND id=?",
+        rusqlite::params![row["value"].to_string(), project_id, row["id"].as_str()],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(row)
+}
+
 pub(crate) fn wire_change(queued: &Value) -> Result<Value> {
     let mut change = queued["value"].clone();
     let fields = change.as_object_mut().ok_or("Missing import change")?;
@@ -665,6 +701,16 @@ pub(crate) fn frozen_skill_proposal(
         .map(|request| json!({"proposal":request})))
 }
 
+pub(crate) async fn submit_suggestion(owner: &str, change: &Value) -> Result<Value> {
+    crate::sync::api_as(
+        owner,
+        "POST",
+        "/v2/governance/action",
+        Some(&json!({"action":"submit","input":{"projectId":change["projectId"],"change":change}})),
+    )
+    .await
+}
+
 pub async fn share(
     db: &Connection,
     owner: &str,
@@ -702,13 +748,7 @@ pub async fn share(
     if !crate::memory_upload::current(db, queued)? {
         return Ok(None);
     }
-    let request = crate::sync::api_as(
-        owner,
-        "POST",
-        "/v2/governance/action",
-        Some(&json!({"action":"submit","input":{"projectId":change["projectId"],"change":change}})),
-    )
-    .await?;
+    let request = submit_suggestion(owner, &change).await?;
     Ok(Some(json!({"proposal":request})))
 }
 
