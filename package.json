@@ -58,7 +58,7 @@
   },
   "license": "GPL-3.0-only",
   "dependencies": {
-    "@portable/protocol": "file:vendor/portable-protocol-0.7.4.tgz"
+    "@portable/protocol": "file:vendor/portable-protocol-0.7.17-owner-review.9505e44.tgz"
   },
   "overrides": {
     "@typescript-eslint/typescript-estree": {
