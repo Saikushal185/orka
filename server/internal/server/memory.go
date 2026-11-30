@@ -130,6 +130,15 @@ func ConsolidateMemory(ctx context.Context, base, current, incoming string, deta
 // ConsolidateLearnedMemory also adjudicates concurrent, unequal additions at
 // the same base position. They can be complementary facts or incompatible values.
 func ConsolidateLearnedMemory(ctx context.Context, base, current, incoming string, details Object, resolver MemoryResolver) (string, []any, error) {
+	if mirror, ok := details["verifiedMirror"].(verifiedMemoryMirror); ok {
+		if mirror.sourceID != "" && mirror.revision > 0 {
+			return incoming, []any{}, nil
+		}
+		return "", nil, &MemoryOwnerDecision{CurrentText: current, ProposedText: incoming}
+	}
+	if independentMeasurements(base, current, incoming, false) {
+		return bothTexts(current, incoming), []any{}, nil
+	}
 	return consolidateMemory(ctx, base, current, incoming, details, resolver, true)
 }
 

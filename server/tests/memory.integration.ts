@@ -18,7 +18,7 @@ import { Blobs, bytesHash } from "./fixtures/blobs.js";
 import { createApi } from "./bridge/main.js";
 import type { MemoryResolver } from "./fixtures/memory-fixtures.js";
 
-await test("owner decisions survive sync retries and receipt replay", () => {
+await test("retained memory and mirror revisions survive sync retries and receipt replay", () => {
   assert.ok(process.env.DATABASE_URL);
   execFileSync(
     "go",
@@ -26,7 +26,7 @@ await test("owner decisions survive sync retries and receipt replay", () => {
       "test",
       "-count=1",
       "-run",
-      "^TestMemoryOwnerDecisionPostgres$",
+      "^TestMemory(OwnerDecision|Mirror)Postgres$",
       "./internal/server",
     ],
     {
@@ -357,45 +357,26 @@ await test(
             files: [await f.file(incomingText)],
           },
         };
-        const result = await f.api("/v2/sync/push", "POST", update);
-        if (
-          result.status === 503 &&
-          result.data.code === "owner_decision_pending"
-        ) {
-          const action = (name: string, input: Record<string, unknown>) =>
-            f.api("/v2/governance/action", "POST", {
-              action: name,
-              input: { projectId: f.project, ...input },
-            });
-          const detail = await action("request", { id: update.id });
-          assert.equal(detail.status, 200, name);
-          assert.deepEqual(detail.data.content.memoryDecision, {
-            currentText,
-            proposedText: incomingText,
+        const route = "/v2/sync/push?memoryDecision=2";
+        const result = await f.api(route, "POST", update);
+        if (result.data.memoryDecision?.status === "held") {
+          assert.equal(result.status, 200, name);
+          assert.equal(result.data.memoryDecision.requestId, update.id);
+          assert.equal(await f.text(result.data), currentText);
+          const rows = await f.api("/v2/governance/action", "POST", {
+            action: "requests",
+            input: { projectId: f.project },
           });
-          assert.equal(detail.data.request.status, "pending");
-          assert.equal(
-            detail.data.request.baseRevision,
-            first.data.event.revision,
+          assert.ok(
+            rows.data.every(
+              (row: { status: string }) => row.status !== "pending",
+            ),
           );
-          // Exercise the owner's selection and dropped upload acknowledgment against real JEV.
-          const keep = expected === "keep_current";
-          const decision = await action("decide", {
-            id: update.id,
-            memoryChoice: keep ? "keep_current" : "accept_incoming",
-            decision: keep ? "reject" : "approve",
-            previewHash: detail.data.request.previewHash,
-            expectedPolicyRevision: detail.data.request.policyRevision,
-          });
-          assert.equal(decision.status, 200, name);
-          const replay = await f.api("/v2/sync/push", "POST", update);
-          assert.equal(replay.status, 200);
-          assert.equal(replay.data.memoryDecision.requestId, update.id);
-          assert.equal(
-            await f.text(replay.data),
-            keep ? currentText : incomingText,
+          assert.deepEqual(
+            (await f.api(route, "POST", update)).data,
+            result.data,
           );
-          console.log(`Live JEV: ${name} → owner decision`);
+          console.log(`Live JEV: ${name} → quietly held`);
           continue;
         }
         assert.equal(

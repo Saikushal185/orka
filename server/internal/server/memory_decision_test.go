@@ -102,9 +102,8 @@ func TestMemoryOwnerDecisionPostgres(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		governed, selected bool
-		choice             string
 	}{
-		{"ungoverned push keep", false, false, "keep_current"}, {"governed selected take", true, true, "accept_incoming"}, {"governed selected keep", true, true, "keep_current"},
+		{"ungoverned push", false, false}, {"governed selected", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			owner, writer, other, device, resource := newID(), newID(), newID(), newID(), newID()
@@ -177,204 +176,180 @@ func TestMemoryOwnerDecisionPostgres(t *testing.T) {
 				}
 				return answers, nil
 			})
-			target, status := push, 503
+			target := push + "?memoryDecision=2"
 			if tc.selected {
-				target, status = "/v2/sharing/selected?memoryDecision=1", 200
+				target = "/v2/sharing/selected?memoryDecision=2"
 			}
 			call(writer, target, incoming, 503)
 			if len(array(action(owner, "requests", Object{}, 200))) != 0 {
-				t.Fatal("provider failure opened a decision")
+				t.Fatal("outage created a review")
 			}
 			unavailable = false
-			pending := call(writer, target, incoming, status)
-			if tc.selected && field(pending, "status") != "approval_required" {
-				t.Fatal("selected sharing published pending memory")
+			ack := call(writer, target, incoming, 200)
+			receipt := ack
+			if tc.selected {
+				if field(ack, "status") != "held" {
+					t.Fatalf("held selected share reported %v", field(ack, "status"))
+				}
+				receipt = field(ack, "receipt")
 			}
-			negotiated := call(writer, push+"?memoryDecision=1", incoming, http.StatusAccepted)
-			request := object(field(negotiated, "request"))
-			if field(negotiated, "status") != "approval_required" || request["id"] != incoming["id"] || request["projectId"] != project || request["resourceId"] != resource || request["status"] != "pending" {
-				t.Fatal("opted-in uploader did not receive the original durable pending request")
+			if !heldMemoryReceipt(receipt) || number(field(field(receipt, "event"), "revision")) != base {
+				t.Fatal("wrong hold receipt")
 			}
-			legacyPending := call(writer, push, incoming, http.StatusServiceUnavailable)
-			if field(legacyPending, "code") != "owner_decision_pending" {
-				t.Fatal("legacy uploader lost its compatible pending response")
+			if Canonical(call(writer, target, incoming, 200)) != Canonical(ack) || calls != 2 {
+				t.Fatalf("unstable hold or repeated inference: %d", calls)
 			}
-			call(writer, target, incoming, status)
-			if calls != 2 {
-				t.Fatalf("dropped response repeated inference: %d", calls)
+			if field(field(call(writer, push, incoming, 200), "memoryDecision"), "status") != "rejected" {
+				t.Fatal("old client cannot retire hold")
 			}
-			wrongBody := merge(incoming, Object{"baseRevision": 0})
-			call(writer, target, wrongBody, 409)
-			requests := array(action(owner, "requests", Object{}, 200))
-			if len(requests) != 1 {
-				t.Fatalf("wanted one request: %v", requests)
+			call(writer, target, merge(incoming, Object{"baseRevision": 0}), 409)
+			if len(array(action(owner, "requests", Object{}, 200))) != 0 || len(array(action(other, "requests", Object{}, 200))) != 0 {
+				t.Fatal("hold surfaced in the review inbox")
 			}
-			if len(array(action(other, "requests", Object{}, 200))) != 0 {
-				t.Fatal("unrelated publisher saw review")
+			rows := array(action(writer, "requests", Object{}, 200))
+			if len(rows) != 1 || field(rows[0], "status") != "rejected" || field(rows[0], "retained") != true || field(rows[0], "unread") != false || field(rows[0], "canReview") != false {
+				t.Fatalf("author's legacy queue cannot settle quietly: %v", rows)
 			}
-			request = object(requests[0])
-			id := Object{"id": request["id"]}
+			id := Object{"id": incoming["id"]}
 			action(other, "request", id, 403)
-			detail := action(owner, "request", id, 200)
-			preview := object(field(field(detail, "content"), "memoryDecision"))
-			if preview["currentText"] != "Quota 10\nChecks\nRun audit\n" || preview["proposedText"] != "Quota 20\nChecks\nRun audit\n" {
-				t.Fatalf("partial preview: %v", preview)
+			detail := action(writer, "request", id, 200)
+			d := object(field(field(detail, "content"), "memoryDecision"))
+			if d["currentText"] != "Quota 10\nChecks\nRun audit\n" || d["proposedText"] != "Quota 20\nChecks\nRun audit\n" {
+				t.Fatal("lost independent edits")
 			}
-			makeDecision := func(r Object) Object {
-				decision := "approve"
-				if tc.choice == "keep_current" {
-					decision = "reject"
+			status := field(detail, "request")
+			action(owner, "decide", merge(id, Object{"previewHash": field(status, "previewHash"), "expectedPolicyRevision": field(status, "policyRevision"), "decision": "approve", "memoryChoice": "accept_incoming"}), 409)
+			if Canonical(run(func(q *Queries) any { return store.heldMemoryIDs(q, owner, project) })) != Canonical([]string{resource}) {
+				t.Fatal("active context included a disputed memory")
+			}
+			reader := Reader{Store: store, User: owner}
+			contextItems := func() []any {
+				reply, err := reader.run(t.Context(), "get_project_context", Object{"projectId": project})
+				if err != nil {
+					t.Fatal(err)
 				}
-				return merge(id, Object{"previewHash": r["previewHash"], "expectedPolicyRevision": r["policyRevision"], "decision": decision, "memoryChoice": tc.choice})
+				return array(field(reply, "items"))
 			}
-			decide := makeDecision(request)
-			action(writer, "decide", decide, 403)
-			noChoice := clone(decide)
-			delete(noChoice, "memoryChoice")
-			action(owner, "decide", noChoice, 409)
-			// An independent write is allowed while review is pending. Stale choices
-			// cannot revert that write. Replaying the original creates a fresh preview.
-			newHead := call(writer, push, change(base, "New header\nQuota 10\nChecks\n"), 200)
-			if number(field(field(newHead, "event"), "revision")) != base+1 {
-				t.Fatal("pending decision advanced resource revision")
-			}
-			old := action(owner, "decide", decide, 200)
-			if field(old, "status") != "stale" {
-				t.Fatal("old decision overwrote newer version")
+			for _, item := range contextItems() {
+				if field(item, "id") == resource {
+					t.Fatal("disputed resource leaked into connector context")
+				}
 			}
 			if tc.selected {
-				reopened := action(owner, "request", id, 200)
-				if field(field(reopened, "request"), "status") != "pending" {
-					t.Fatal("owner could not reopen stale selected share")
-				}
-			} else {
-				call(writer, target, incoming, status)
-			}
-			requests = array(action(owner, "requests", Object{}, 200))
-			if len(requests) != 1 || field(requests[0], "id") != request["id"] {
-				t.Fatal("refresh duplicated decision")
-			}
-			fresh := object(requests[0])
-			if fresh["previewHash"] == request["previewHash"] {
-				t.Fatal("stale hash reused")
-			}
-			action(owner, "decide", decide, 409)
-			// A policy bump also fences the preview. The author still has authority.
-			if tc.governed {
-				migration := object(action(owner, "migration-preview", Object{}, 200))
-				rules := defaultRolePolicies()
-				object(rules["member"])["memory"] = "write"
-				action(owner, "save-role-policy", Object{"expectedPolicyRevision": fresh["policyRevision"], "operationId": newID(), "policies": rules, "migrationHash": migration["migrationHash"]}, 200)
-				if old := object(array(action(owner, "requests", Object{}, 200))[0]); old["status"] != "stale" || old["policyRevision"] != fresh["policyRevision"] {
-					t.Fatal("role migration grandfathered a memory decision")
-				}
-			} else {
+				// A suggestion cannot suppress an authorized published fact.
 				run(func(q *Queries) any {
-					q.Exec("update orka.projects set policy_revision=policy_revision+1 where id=$1", project)
+					q.Exec(`update orka.review_requests set content=jsonb_set(content,'{suggestion}','true') where project_id=$1 and id=$2`, project, incoming["id"])
 					return nil
 				})
-			}
-			action(owner, "decide", makeDecision(fresh), 409)
-			call(writer, target, incoming, status)
-			fresh = object(array(action(owner, "requests", Object{}, 200))[0])
-			decide = makeDecision(fresh)
-			if tc.governed {
-				run(func(q *Queries) any {
-					store.setRule(q, project, refID, writer, Object{"mode": "hidden", "canShare": false})
-					return nil
-				})
-				action(owner, "decide", merge(decide, Object{"decision": "reject", "memoryChoice": "keep_current"}), 403)
-				run(func(q *Queries) any {
-					q.Exec("delete from orka.resource_access where project_id=$1 and resource_id=$2 and user_id=$3", project, refID, writer)
-					return nil
-				})
-			}
-			settled := action(owner, "decide", decide, 200)
-			if field(settled, "status") == "pending" || field(settled, "status") == "stale" {
-				t.Fatal("owner failed to settle")
-			}
-			if Canonical(action(owner, "decide", decide, 200)) != Canonical(settled) {
-				t.Fatal("decision retry changed result")
-			}
-			statuses := map[string]int{}
-			for _, log := range array(field(action(owner, "logs", Object{}, 200), "items")) {
-				if field(log, "requestId") == request["id"] && field(log, "status") != nil {
-					statuses[text(field(log, "status"))]++
+				if len(run(func(q *Queries) any { return store.heldMemoryIDs(q, owner, project) }).([]string)) != 0 {
+					t.Fatal("suggestion masked shared context")
 				}
-			}
-			if len(statuses) != 2 || statuses[text(field(settled, "status"))] != 1 || statuses["stale"] != 1 {
-				t.Fatalf("wanted one final and one stale audit entry, got %v", statuses)
-			}
-			before := calls
-			receipt := call(writer, push, incoming, 200)
-			if field(field(receipt, "memoryDecision"), "status") != field(settled, "status") {
-				t.Fatal("terminal receipt missing decision")
+				run(func(q *Queries) any {
+					q.Exec(`update orka.review_requests set content=jsonb_set(content,'{suggestion}','false') where project_id=$1 and id=$2`, project, incoming["id"])
+					return nil
+				})
 			}
 			if tc.selected {
-				wantStatus := "published"
-				if tc.choice == "keep_current" {
-					wantStatus = "rejected"
-					legacy := call(writer, "/v2/sharing/selected", incoming, 200)
-					summary := object(field(legacy, "request"))
-					if field(legacy, "status") != "approval_required" || summary["status"] != "rejected" || summary["id"] != incoming["id"] || summary["resourceId"] != resource || summary["projectId"] != project {
-						t.Fatal("older desktop cannot acknowledge a rejected selected share")
-					}
-				}
-				replayed := call(writer, target, incoming, 200)
-				if field(replayed, "status") != wantStatus || Canonical(field(replayed, "receipt")) != Canonical(receipt) {
-					t.Fatal("selected share lost the owner's terminal disposition on retry")
+				old := call(writer, "/v2/sharing/selected?memoryDecision=1", incoming, 200)
+				if field(old, "status") != "rejected" {
+					t.Fatal("old selected uploader did not settle")
 				}
 			}
-			r := object(field(field(receipt, "event"), "resource"))
-			expect := "New header\nQuota 10\nChecks\nRun audit\n"
-			if tc.choice == "accept_incoming" {
-				expect = "New header\nQuota 20\nChecks\nRun audit\n"
+			// Retained file bytes must not be readable just by knowing their hash.
+			rawHash := text(field(array(field(incoming["resource"], "files"))[0], "hash"))
+			if run(func(q *Queries) any { return store.blobReadable(q, other, project, rawHash) }) != false {
+				t.Fatal("other member read retained-only bytes")
 			}
-			got := run(func(q *Queries) any { return store.memoryDecisionText(q, project, r) })
-			if !includes(stringsOf(r["contextSources"]), refID) {
-				t.Fatal("retained text lost source provenance")
+			if run(func(q *Queries) any { return store.blobReadable(q, writer, project, rawHash) }) != true {
+				t.Fatal("author lost retained bytes")
 			}
-			if got != expect {
-				t.Fatalf("wrong committed text: %q", got)
+			// Independently accepted exact content is fresh evidence. Its own write
+			// is the only revision, and the original sender keeps its immutable ACK.
+			store.Resolver = memoryResolverFunc(func(_ context.Context, state Object) ([]Object, error) {
+				result := []Object{}
+				for range array(state["conflicts"]) {
+					result = append(result, Object{"choice": "accept_incoming"})
+				}
+				return result, nil
+			})
+			confirmed := call(writer, push, change(base, "Quota 20\nChecks\nRun audit\n"), 200)
+			if number(field(field(confirmed, "event"), "revision")) != base+1 || len(run(func(q *Queries) any { return store.heldMemoryIDs(q, owner, project) }).([]string)) != 0 {
+				t.Fatal("accepted candidate did not clear context hold")
 			}
-			if Canonical(receipt) != Canonical(call(writer, push, incoming, 200)) || calls != before {
-				t.Fatal("lost ACK reapplied owner decision")
+			found := false
+			for _, item := range contextItems() {
+				if field(item, "id") == resource {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("resolved context remained hidden")
+			}
+			if Canonical(call(writer, target, incoming, 200)) != Canonical(ack) {
+				t.Fatal("late retry changed held receipt")
+			}
+			// A mirror can retry without a connected uploader. First bind it while the
+			// upstream revision is known. A newer matching source later publishes
+			// the exact held proposal and leaves the historical receipt intact.
+			withResource := func(id string, rev int64, body, mirror string) Object {
+				m := change(rev, body)
+				meta := Object{"topic": "Catalog", "scope": "billing", "provider": "codex", "supersedes": []any{}}
+				if mirror != "" {
+					meta["mirrorOf"] = mirror
+				}
+				m["resource"] = merge(object(m["resource"]), Object{"resourceId": id, "source": "shared", "logicalPath": "knowledge/" + id + ".md", "memory": meta})
+				return m
+			}
+			src, mir, derived := newID(), newID(), newID()
+			sourceAck := call(writer, push, withResource(src, 0, "signed limit 14\n", ""), 200)
+			sourceRev := number(field(field(sourceAck, "event"), "revision"))
+			mirrorAck := call(writer, push, withResource(mir, 0, "signed limit 14\n", src), 200)
+			mirrorRev := number(field(field(mirrorAck, "event"), "revision"))
+			child := withResource(derived, 0, "Derived limit.\n", "")
+			object(child["resource"])["contextSources"] = []any{mir}
+			call(writer, push, child, 200)
+			wantMirror := withResource(mir, mirrorRev, "signed limit 22\n", src)
+			held := call(writer, push+"?memoryDecision=2", wantMirror, 200)
+			if !heldMemoryReceipt(held) || field(field(held, "memoryDecision"), "withholdContext") != true {
+				t.Fatal("mirror candidate overrode its source")
+			}
+			suppressed := stringsOf(run(func(q *Queries) any { return store.heldMemoryIDs(q, owner, project) }))
+			if !includes(suppressed, mir) || !includes(suppressed, derived) {
+				t.Fatalf("did not withhold derived disputed values: %v", suppressed)
+			}
+			latest := "signed limit 22\n"
+			if tc.selected {
+				latest = "signed limit 14\n"
+			}
+			call(writer, push, withResource(src, sourceRev, latest, ""), 200)
+			proved := run(func(q *Queries) any { return store.memoryDecisionText(q, project, store.resource(q, project, mir)) })
+			if proved != latest || len(run(func(q *Queries) any { return store.heldMemoryIDs(q, owner, project) }).([]string)) != 0 {
+				t.Fatalf("verified source did not settle its mirror: %q", proved)
+			}
+			if Canonical(call(writer, push+"?memoryDecision=2", wantMirror, 200)) != Canonical(held) {
+				t.Fatal("source recheck mutated original receipt")
 			}
 			if !tc.selected {
-				// An actual oversized replacement takes the same durable HTTP path without inference.
+				// The provider context bound also makes a passive durable hold.
 				store.Resolver = &JevResolver{}
-				frozen := change(number(r["revision"]), strings.Replace(expect, "Quota 10", strings.Repeat("large", 5000), 1))
-				path := push + "?memoryDecision=1"
-				start := call(writer, path, frozen, http.StatusAccepted)
-				waiting := object(field(start, "request"))
-				if waiting["id"] != frozen["id"] || waiting["baseRevision"] != r["revision"] || Canonical(call(writer, path, frozen, http.StatusAccepted)) != Canonical(start) {
-					t.Fatal("oversized replacement was published or duplicated on retry")
-				}
-				action(owner, "decide", Object{"id": waiting["id"], "decision": "reject", "memoryChoice": "keep_current", "previewHash": waiting["previewHash"], "expectedPolicyRevision": waiting["policyRevision"]}, 200)
-				final := call(writer, path, frozen, 200)
-				if field(field(final, "memoryDecision"), "status") != "rejected" || field(field(final, "event"), "revision") != r["revision"] {
-					t.Fatal("rejected oversized replacement changed the accepted revision")
+				var large = change(number(field(field(confirmed, "event"), "revision")), strings.Repeat("oversized ", 3000)+"\n")
+				heldLarge := call(writer, push+"?memoryDecision=2", large, 200)
+				if !heldMemoryReceipt(heldLarge) || Canonical(call(writer, push+"?memoryDecision=2", large, 200)) != Canonical(heldLarge) || len(array(action(owner, "requests", Object{}, 200))) != 0 {
+					t.Fatal("oversized input prompted or changed on retry")
 				}
 			}
-			if tc.selected {
-				// A concurrent accepted edit can settle the disputed span while the
-				// original upload still has a distinct, deterministic line addition.
-				base = number(r["revision"])
-				next := change(base, "New header\nQuota 30\nChecks\nRun audit\nRetain note\n")
-				call(writer, target, next, status)
-				store.Resolver = memoryResolverFunc(func(_ context.Context, state Object) ([]Object, error) {
-					result := []Object{}
-					for range array(state["conflicts"]) {
-						result = append(result, memoryAnswer("accept_incoming"))
-					}
-					return result, nil
-				})
-				call(writer, push, change(base, "New header\nQuota 30\nChecks\nRun audit\n"), 200)
-				detail := action(owner, "request", Object{"id": next["id"]}, 200)
-				alternatives := object(field(field(detail, "content"), "memoryDecision"))
-				if alternatives["currentText"] != alternatives["proposedText"] || alternatives["currentText"] != "New header\nQuota 30\nChecks\nRun audit\nRetain note\n" {
-					t.Fatalf("regenerated alternative dropped agreed edits: %v", alternatives)
-				}
+			// Simulate an installed service upgrading while an uploader still waits
+			// for a v1 owner decision. The row is never an actionable owner review.
+			run(func(q *Queries) any {
+				q.Exec("delete from orka.receipts where project_id=$1 and id=$2", project, incoming["id"])
+				q.Exec(`update orka.review_requests set payload=jsonb_set(payload,'{status}','"pending"') where project_id=$1 and id=$2`, project, incoming["id"])
+				return nil
+			})
+			if len(array(action(owner, "requests", Object{}, 200))) != 0 {
+				t.Fatal("legacy pending memory prompted owner")
+			}
+			if !heldMemoryReceipt(call(writer, push+"?memoryDecision=2", incoming, 200)) {
+				t.Fatal("legacy pending upload failed to retire")
 			}
 		})
 	}

@@ -39,6 +39,12 @@ func (s *Store) requestRows(q *Queries, user, project string) []any {
 	policy := s.projectAccess(q, project, user)
 	for _, row := range q.Rows("select payload,content from orka.review_requests where project_id=$1 and ($2 or payload->>'decisionKind'=$3) order by payload->>'createdAt' desc", project, policy["governed"], memoryConflict) {
 		request := object(row["payload"])
+		if passiveMemory(request) {
+			if user == request["author"] && s.requestReadable(q, user, project, request, object(field(row["content"], "resource"))) {
+				result = append(result, heldSummary(request))
+			}
+			continue
+		}
 		canReview := s.reviewer(q, user, request, object(row["content"]))
 		if user != text(request["author"]) && !canReview {
 			continue
@@ -332,13 +338,15 @@ func (s *Store) submitReview(q *Queries, user, project string, p, input Object) 
 		s.requireAccess(q, user, project, target, "suggest", existing == nil)
 		q.Require(s.requestReadable(q, user, project, object(prior["payload"]), object(field(prior["content"], "resource"))), 403, "Request access denied")
 		priorRequest := object(prior["payload"])
-		if priorRequest["decisionKind"] != memoryConflict || !includes([]string{"pending", "stale"}, text(priorRequest["status"])) || memoryDecisionCurrent(priorRequest, p, existing) {
-			return priorRequest
+		if passiveMemory(priorRequest) {
+			return heldSummary(priorRequest)
 		}
+		return priorRequest
 	}
 	preview := s.change(q, user, change, ChangeOptions{Preview: true})
-	if preview["status"] == "approval_required" {
-		return preview["request"]
+	if heldMemoryReceipt(preview) {
+		row := q.One("select payload from orka.review_requests where project_id=$1 and id=$2", project, change["id"])
+		return heldSummary(object(row["payload"]))
 	}
 	if !q.Require(!flag(preview["conflict"]), 409, "Resolve the session conflict before suggesting changes") {
 		return nil
@@ -416,11 +424,8 @@ func (s *Store) reviewAction(q *Queries, user, project string, p Object, action 
 		return nil
 	}
 	if action == "request" {
-		if canReview && request["decisionKind"] == memoryConflict {
-			request, content = s.refreshMemoryDecision(q, project, request, content, p)
-			if q.err != nil {
-				return nil
-			}
+		if passiveMemory(request) {
+			request, canReview = heldSummary(request), false
 		}
 		audience := []any{}
 		result := Object{"request": merge(request, Object{"canReview": canReview}), "content": content, "audience": audience}
@@ -428,9 +433,7 @@ func (s *Store) reviewAction(q *Queries, user, project string, p Object, action 
 			detail := clone(content)
 			detail["memoryDecision"] = Object{"currentText": s.memoryDecisionText(q, project, object(content["keepResource"])), "proposedText": s.memoryDecisionText(q, project, object(content["resource"]))}
 			result["content"] = detail
-			if request["status"] == "pending" && !memoryDecisionCurrent(request, p, s.resource(q, project, text(request["resourceId"]))) {
-				result["request"] = merge(request, Object{"status": "stale", "canReview": false})
-			}
+
 		}
 		if text(request["type"]) == "change" {
 			base := q.One("select payload from orka.snapshots where project_id=$1 and resource_id=$2 and revision=$3", project, request["resourceId"], request["baseRevision"])
@@ -464,7 +467,7 @@ func (s *Store) reviewAction(q *Queries, user, project string, p Object, action 
 		}
 		return result
 	}
-	if !q.Require(canReview, 403, "Review permission required") {
+	if !q.Require(!passiveMemory(request), 409, "Memory is retained without a decision") || !q.Require(canReview, 403, "Review permission required") {
 		return nil
 	}
 	if text(request["status"]) != "pending" {
@@ -473,9 +476,7 @@ func (s *Store) reviewAction(q *Queries, user, project string, p Object, action 
 	if !q.Require(v["decision"] != nil && v["previewHash"] == request["previewHash"], 409, "Review the exact proposed version first") || !q.Require(v["expectedPolicyRevision"] != nil && number(v["expectedPolicyRevision"]) == number(p["policyRevision"]), 409, "Permissions changed; refresh and review again") {
 		return nil
 	}
-	if request["decisionKind"] == memoryConflict {
-		s.applyMemoryDecision(q, project, request, content, p, v)
-	} else if text(v["decision"]) == "approve" {
+	if text(v["decision"]) == "approve" {
 		if !q.Require(!(p["rolePolicies"] != nil && text(request["type"]) == "access"), 409, "This project now uses role policies. Review the person's role in Settings instead of granting an individual exception. The pending request is retained.") {
 			return nil
 		}
@@ -604,7 +605,7 @@ func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision in
 		next = number(scanned[len(scanned)-1]["revision"])
 	}
 	requests := s.requestRows(q, user, project)
-	return Object{"events": events, "cursor": next, "hasMore": next < maximum, "presence": presence, "reset": reset, "governed": p["governed"], "policyRevision": p["policyRevision"], "requests": requests}
+	return Object{"events": events, "cursor": next, "hasMore": next < maximum, "presence": presence, "reset": reset, "governed": p["governed"], "policyRevision": p["policyRevision"], "requests": requests, "heldMemoryIds": s.heldMemoryIDs(q, user, project)}
 }
 
 // currentSessionEvent materializes a sync feed event without reviving old

@@ -110,6 +110,9 @@ func (s *Store) saveChange(q *Queries, user string, input Object, revision int64
 	receipt := Object{"event": event, "conflict": len(conflicts) > 0}
 	q.Exec("update orka.projects set revision=$2 where id=$1", project, revision)
 	q.Exec("insert into orka.events values($1,$2,$3)", project, revision, event)
+	if policyClass(resource) == "memory" {
+		q.memoryChanges = append(q.memoryChanges, resource)
+	}
 	q.Exec("insert into orka.receipts values($1,$2,$3,$4,$5)", project, user, input["id"], Hash(input), receipt)
 	return receipt
 }
@@ -180,6 +183,7 @@ func (s *Store) change(q *Queries, user string, input Object, options ChangeOpti
 	}
 	project := text(input["projectId"])
 	incoming := clone(object(input["resource"]))
+	delete(incoming, "memorySource") // Proof is computed at admission from the locked project.
 	id := text(incoming["resourceId"])
 	if !s.requireActiveSource(q, project, incoming["sourceId"]) {
 		return nil
@@ -213,6 +217,15 @@ func (s *Store) change(q *Queries, user string, input Object, options ChangeOpti
 	}
 	s.verifyFiles(q, project, user, array(incoming["files"]))
 	s.sourcePermissions(q, user, project, incoming, existing, options.Preview)
+	if !flag(incoming["deleted"]) && text(field(incoming["memory"], "mirrorOf")) != "" {
+		source := s.memoryMirrorSource(q, user, project, existing, incoming)
+		if source != nil && memoryFileHash(source) == memoryFileHash(incoming) {
+			incoming["memorySource"] = Object{"resourceId": source["resourceId"], "revision": source["revision"]}
+		} else if options.Exact {
+			q.Require(false, 409, "The source of record changed; refresh the memory")
+			return nil
+		}
+	}
 	exactVersion := flag(incoming["deleted"]) && text(incoming["kind"]) != "session" || flag(access["governed"]) && includes([]string{"instructions", "skill", "plan"}, policyClass(existing))
 	if existing != nil && exactVersion && !q.Require(number(input["baseRevision"]) == number(existing["revision"]), 409, "Resource changed; refresh and review the exact version again") {
 		return nil
@@ -285,8 +298,12 @@ func (s *Store) change(q *Queries, user string, input Object, options ChangeOpti
 		planner := ConsolidateMemory
 		if policyClass(resource) == "memory" {
 			planner = ConsolidateLearnedMemory
-			if previous != nil && memoryDecisionCurrent(previous, p, current) {
-				return memoryPending(previous)
+			if text(field(resource["memory"], "mirrorOf")) != "" {
+				details["verifiedMirror"] = verifiedMemoryMirror{sourceID: text(field(resource["memorySource"], "resourceId")), revision: number(field(resource["memorySource"], "revision"))}
+			}
+			if passiveMemory(previous) {
+				// The older owner-review path already retained both versions on disk.
+				return s.acknowledgeMemoryHold(q, user, identity, current)
 			}
 		}
 		resolver := s.Resolver
@@ -300,12 +317,9 @@ func (s *Store) change(q *Queries, user string, input Object, options ChangeOpti
 		if !q.Check(err) {
 			return nil
 		}
-		if previous != nil {
-			// A stale proposal still requires a fresh owner signature, even when the
-			// new project state would now admit an automatic answer.
-			return s.queueMemoryDecision(q, user, identity, p, base, current, resource, &MemoryOwnerDecision{CurrentText: merged, ProposedText: merged}, options.Preview)
+		if _, mirror := details["verifiedMirror"].(verifiedMemoryMirror); !mirror {
+			resource = s.memoryVersion(q, project, base, current, resource, merged)
 		}
-		resource = s.memoryVersion(q, project, base, current, resource, merged)
 		resolutions = answers
 	} else if text(current["kind"]) == "session" && differs && (number(input["baseRevision"]) != number(current["revision"]) || len(conflicts) > 0) {
 		candidate := Object{"id": input["id"], "resourceId": id, "author": user, "deviceId": input["deviceId"], "candidate": resource, "revision": revision}

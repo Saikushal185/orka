@@ -289,17 +289,22 @@ func (s *Store) requestReadable(q *Queries, user, project string, request, resou
 	return true
 }
 func (s *Store) blobReadable(q *Queries, user, project, hash string) bool {
-	if !flag(s.projectAccess(q, project, user)["governed"]) {
+	governed := flag(s.projectAccess(q, project, user)["governed"])
+	pattern := string(jsonBytes([]any{Object{"hash": hash}}))
+	// Ungoverned projects share their accepted blobs. A retained upload and its
+	// private variants still belong to the uploader and the authorized owner.
+	heldFiles := "(content->'resource'->'files' @> $2::jsonb or content->'keepResource'->'files' @> $2::jsonb or content->'change'->'resource'->'files' @> $2::jsonb)"
+	if !governed && q.One("select 1 from orka.review_requests where project_id=$1 and payload->>'decisionKind'='memory_conflict' and "+heldFiles+" limit 1", project, pattern) == nil {
 		return q.err == nil
 	}
-	pattern := string(jsonBytes([]any{Object{"hash": hash}}))
+
 	resources := q.Rows("select id as resource_id from orka.resources where project_id=$1 and payload->'files' @> $2::jsonb union select resource_id from orka.snapshots where project_id=$1 and payload->>'kind'<>'session' and payload->'files' @> $2::jsonb union select resource_id from orka.conflicts where project_id=$1 and not resolved and payload->'candidate'->'files' @> $2::jsonb", project, pattern)
 	for _, r := range resources {
 		if s.canRead(q, user, project, text(r["resource_id"])) {
 			return true
 		}
 	}
-	proposals := q.Rows("select payload,content from orka.review_requests where project_id=$1 and (content->'resource'->>'kind'<>'session' or payload->>'status'='pending') and (content->'resource'->'files' @> $2::jsonb or content->'keepResource'->'files' @> $2::jsonb)", project, pattern)
+	proposals := q.Rows("select payload,content from orka.review_requests where project_id=$1 and (content->'resource'->>'kind'<>'session' or payload->>'status'='pending') and "+heldFiles, project, pattern)
 	for _, row := range proposals {
 		if s.requestReadable(q, user, project, object(row["payload"]), object(field(row["content"], "resource"))) {
 			return true
@@ -311,6 +316,10 @@ func (s *Store) setRule(q *Queries, project, id, user string, rule Object) {
 	q.Exec("insert into orka.resource_access values($1,$2,$3,$4) on conflict(project_id,resource_id,user_id) do update set rule=excluded.rule", project, id, user, rule)
 }
 func (s *Store) sourcePermissions(q *Queries, user, project string, r, current Object, preview bool) {
+	s.prepareMemoryMirror(q, user, project, current, r)
+	if q.err != nil {
+		return
+	}
 	supersedes := stringsOf(field(r["memory"], "supersedes"))
 	refs := append(stringsOf(current["contextSources"]), stringsOf(r["contextSources"])...)
 	refs = unique(append(refs, supersedes...))
