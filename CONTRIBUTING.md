@@ -37,6 +37,7 @@ Browser tests use Google Chrome on macOS and Playwright Chromium on Linux. Nativ
 - Run `npm run format` and keep ESLint and Prettier checks passing.
 - Keep native request lifetimes and account/project workflows in their dedicated hooks. Bind asynchronous results to the selected resource and revision, clear stale content, and provide retries for failed reads.
 - Call native commands through `invoke` in `apps/mac/src/components/product-command.ts`. When you register a command in `main.rs`, add its name to `native-command.ts`; lint and `npm test` enforce both.
+- `scripts/lint-rules.js` holds renderer rules that each encode a recurring review finding. When a rule reports, use the component or classifier it names. Add a file to an allowlist in `eslint.config.js` only with a stated reason.
 - Keep changes focused and reuse existing protocol schemas, native contracts, and UI components.
 - Read the [design system](docs/design-system/components.md) before changing the interface.
 - Preserve app identifiers, Keychain services, account storage, and sync contracts unless an explicit migration accompanies the change.
