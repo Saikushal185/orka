@@ -869,6 +869,52 @@ async fn remote(action: &str, input: &Value) -> Result<Value> {
     )
     .await
 }
+async fn submit_memory_suggestion(
+    db: Connection,
+    project: &Value,
+    draft_id: &str,
+    project_id: &str,
+) -> Result<Value> {
+    let queued = crate::context_sharing::queue_memory_suggestion(&db, project, draft_id)?;
+    let owner = db::get(&db, "user")?;
+    let replaced = "The source memory was replaced. Review the newer edit.";
+    if !crate::memory_upload::current(&db, &queued)? {
+        return Err(replaced.into());
+    }
+    let mut request = queued["value"].clone();
+    let fields = request.as_object_mut().ok_or("Missing memory submission")?;
+    fields.remove("contextDraft");
+    fields.remove("reviewRequired");
+    let result = match sync::upload(
+        owner.as_str().ok_or("Sign in required")?,
+        project_id,
+        &request["resource"],
+    )
+    .await
+    {
+        Err(error) => Err(error),
+        Ok(()) if !crate::memory_upload::begin_dispatch(&db, &queued)? => {
+            return Err(replaced.into())
+        }
+        Ok(()) => remote("submit", &json!({"projectId":project_id,"change":request})).await,
+    };
+    let accepted = match result {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            sync::record_upload_failure(&db, &queued, &error)?;
+            return Err(error);
+        }
+    };
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    crate::context_sharing::complete(&tx, &queued, &json!({"proposal":accepted}))?;
+    tx.execute(
+        "DELETE FROM outbox WHERE project=? AND id=?",
+        params![project_id, queued["id"].as_str()],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(accepted)
+}
 #[tauri::command]
 pub async fn governance_command(action: String, input: Value) -> Result<Value> {
     if !crate::env::enabled() && (input["class"] == "env" || action == "replace-env") {
@@ -1020,6 +1066,11 @@ pub async fn governance_command(action: String, input: Value) -> Result<Value> {
                     db::upsert(&db,"drafts",id,project_id,&draft)?;
                 }
                 return crate::context_sharing::queue(&db, &p, id);
+            }
+            if crate::memory_upload::learned(&draft["resource"]) {
+                let accepted = submit_memory_suggestion(db, &p, id, project_id).await?;
+                record_usage("memory_candidate_submitted");
+                return Ok(accepted);
             }
             projects::require_sharing(&db,project_id,draft["resource"]["kind"].as_str().ok_or("Missing kind")?)?;
             let mut r=draft["resource"].clone();
