@@ -4,12 +4,13 @@ import {
   type InvokeOptions,
 } from "@tauri-apps/api/core";
 import { productAction } from "./desktop-usage.js";
+import type { NativeCommand } from "./native-command.js";
 import type { ProductEvent } from "./product-event.js";
 
 type Outcomes = Readonly<Record<string, ProductEvent>>;
 // Only user-initiated operations whose acknowledged result confirms the outcome.
 // Reads, polling, retries inside the transport, and arguments never enter the event.
-const acknowledged: Readonly<Record<string, Outcomes>> = {
+const acknowledged: Readonly<Partial<Record<NativeCommand, Outcomes>>> = {
   project_command: {
     leave: "project_left",
     archive: "project_archived",
@@ -58,7 +59,7 @@ const acknowledged: Readonly<Record<string, Outcomes>> = {
     revoke: "connector_revoked",
   },
 };
-const simple: Outcomes = {
+const simple: Readonly<Partial<Record<NativeCommand, ProductEvent>>> = {
   open_editor: "resource_editor_opened",
   disconnect_project_source: "source_disconnected",
   export_bundle: "resource_bundle_exported",
@@ -71,7 +72,7 @@ const simple: Outcomes = {
 };
 
 export async function invoke<T>(
-  command: string,
+  command: NativeCommand,
   args?: InvokeArgs,
   options?: InvokeOptions,
 ): Promise<T> {

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./product-command.js";
 
 /** Delivers orka:// links from launch and from the running app; other protocols are ignored. */
 export function useDeepLinks(
