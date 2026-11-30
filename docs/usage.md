@@ -152,6 +152,12 @@ unresolved session branches stay preserved for review. A matching existing
 instruction file can establish its installation baseline without being rewritten;
 an incoming instruction change still requires local review.
 
+### Queued memory edits
+
+If a learned-memory edit is too large to consolidate automatically, a compatible service sends it to the project owner in **Reviews**. The last accepted revision stays available while the decision is pending. After the owner chooses, Sync retrieves the result for that upload.
+
+On an older service, open **Sync → Review upload** to see the saved snapshot. Choose **Keep as private draft** to retain it on this Mac for revision, or **Retry after upgrade** to send the same snapshot once the service supports owner review. Other items can continue syncing while the edit waits.
+
 ### Opt-in project sharing
 
 Create and Join offer independent **Share automatically** and **Only when asked**
