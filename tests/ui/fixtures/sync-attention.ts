@@ -20,6 +20,7 @@ export async function syncAttentionFixture(
   options: {
     planUploadReview?: boolean;
     sessionRecovery?: boolean;
+    queuedPlanContent?: string;
     planUnavailable?: "deleted" | "missing";
   } = {},
 ) {
@@ -367,7 +368,9 @@ export async function syncAttentionFixture(
                   "content.md": "# Shared checklist\nShared milestone\n",
                 },
                 files: {
-                  "content.md": "# Queued checklist\nQueued milestone\n",
+                  "content.md":
+                    options.queuedPlanContent ??
+                    "# Queued checklist\nQueued milestone\n",
                 },
                 beforeManifest: [
                   { path: "content.md", hash: "shared-plan", binary: false },

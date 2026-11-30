@@ -1,5 +1,6 @@
 import { useProductView } from "./desktop-usage.js";
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -10,14 +11,10 @@ import { useQuery } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import type { SessionConflict } from "@portable/protocol";
 import type { WorkspaceResource as Resource } from "../types.js";
-import type { Inspection } from "../types.js";
+import type { Inspection, SessionSnapshotSelection } from "../types.js";
 
-/**
- * The largest transcript the reader renders. WebKit lays out a single text
- * block on the main thread: about 0.8 s at 4 MB, 3 s at 17 MB and 8 s at 44 MB
- * of transcript text. Larger transcripts offer a download instead.
- */
-export const TRANSCRIPT_RENDER_LIMIT = 4 * 1024 * 1024;
+/** The comparison to select when opening a resource reader. */
+export type ResourceComparison = "changes" | { conflictId: string };
 
 export interface ResourceView {
   /** The inspected file: SKILL.md for skills, session.jsonl for sessions, otherwise the first file. */
@@ -29,6 +26,11 @@ export interface ResourceView {
   /** The conflict version being read; empty for the shared version. */
   preview: string;
   setPreview: Dispatch<SetStateAction<string>>;
+  /** The preserved side displayed during a session conflict. */
+  sessionVersion?: Resource;
+  sessionContentKey: string;
+  /** Undefined for a live reader, null for a deleted comparison side. */
+  sessionSelection?: SessionSnapshotSelection | null;
   fullTranscript: boolean;
   setFullTranscript: Dispatch<SetStateAction<boolean>>;
   /** Literal line diff against the previous revision. */
@@ -37,6 +39,7 @@ export interface ResourceView {
   rawMarkdown: boolean;
   setRawMarkdown: Dispatch<SetStateAction<boolean>>;
   canRenderMarkdown: boolean;
+  onTranscriptReady: () => void;
 }
 
 /**
@@ -94,13 +97,41 @@ export function useResourceView(
   useEffect(() => {
     if (preview && !conflicts.some((c) => c.id === preview)) setPreview("");
   }, [conflicts, preview]);
-  const conflict = conflicts.find((item) => item.id === preview);
+  const sessionConflicts = conflicts.filter(
+    (item) =>
+      item.resourceId === id &&
+      item.candidate.projectId === resource?.projectId,
+  );
+  const conflict = sessionConflicts.find((item) => item.id === preview);
+  const sessionVersion =
+    kind === "session" && sessionConflicts.length
+      ? (conflict?.candidate ?? resource)
+      : undefined;
+  const sessionSelection = !sessionVersion
+    ? undefined
+    : sessionVersion.deleted
+      ? null
+      : {
+          conflictId: conflict?.id,
+          reviewed: {
+            projectId: sessionVersion.projectId,
+            resourceId: sessionVersion.resourceId,
+            source: sessionVersion.source,
+            files: sessionVersion.files.map(({ path, hash }) => ({
+              path,
+              hash,
+            })),
+          },
+        };
+  const sessionContentKey =
+    (sessionVersion ?? resource)?.files.map((item) => item.hash).join(":") ??
+    "";
   const enabled = Boolean(
     selection === selectionKey &&
     id &&
     file &&
     (!preview || conflict) &&
-    (kind !== "session" || fullTranscript),
+    kind !== "session",
   );
   const inspection = useQuery({
     queryKey: [
@@ -110,6 +141,7 @@ export function useResourceView(
       resource?.projectId,
       id,
       resource?.revision,
+      Boolean(sessionVersion),
       file,
       resource?.files.find((item) => item.path === file)?.hash,
       preview,
@@ -117,15 +149,12 @@ export function useResourceView(
       conflict?.candidate.files,
     ],
     enabled,
-    // Live fork history can change without changing the catalog's file hash.
-    // Re-entering Transcript should refresh the version offered for download.
-    ...(kind === "session" && { staleTime: 0 }),
     queryFn: async ({ signal }) => {
       const result = await invoke<Inspection>("inspect_resource", {
         id,
         file,
         conflictId: preview || null,
-        maxBytes: kind === "session" ? TRANSCRIPT_RENDER_LIMIT : null,
+        maxBytes: null,
       });
       // Native IPC itself cannot be aborted. Consuming the signal lets Query
       // discard a response after selection or scope changes.
@@ -133,6 +162,16 @@ export function useResourceView(
       return result;
     },
   });
+  const transcriptKey = JSON.stringify([
+    selectionKey,
+    resource?.revision,
+    preview,
+  ]);
+  const [readyTranscript, setReadyTranscript] = useState<string | null>(null);
+  const onTranscriptReady = useCallback(
+    () => setReadyTranscript(transcriptKey),
+    [transcriptKey],
+  );
   const reading = useRef<{ id?: string; revision?: number }>({});
   const [updatedRevision, setUpdatedRevision] = useState<string>();
   useEffect(() => {
@@ -149,8 +188,10 @@ export function useResourceView(
     reading.current = { id, revision };
   }, [id, resource?.revision, scope]);
   useProductView(
-    enabled &&
-      inspection.data &&
+    ((enabled && inspection.data) ||
+      (kind === "session" &&
+        fullTranscript &&
+        readyTranscript === transcriptKey)) &&
       updatedRevision === JSON.stringify([scope, id, resource?.revision])
       ? "resource_revision_viewed"
       : undefined,
@@ -185,12 +226,18 @@ export function useResourceView(
     },
     preview,
     setPreview,
+    sessionVersion,
+    sessionSelection,
+    sessionContentKey: sessionVersion
+      ? `shared:${sessionContentKey}`
+      : sessionContentKey,
     fullTranscript,
     setFullTranscript,
     changes,
     setChanges,
     rawMarkdown,
     setRawMarkdown,
+    onTranscriptReady,
     canRenderMarkdown:
       resource?.kind !== "session" && /\.(md|markdown|mdown)$/i.test(file),
   };

@@ -767,12 +767,28 @@ pub async fn session_display_title(id: String) -> Result<Option<String>> {
 
 const CONFLICT_PREVIEW_MISSING: &str = "Conflict changed; refresh before inspecting";
 
-/// The stored resource, or a conflict's incoming candidate when previewing one.
-fn inspection_candidate(
+/// A conflict compares two preserved versions. A normal session reader can
+/// instead follow the live conversation on this Mac.
+pub(crate) struct InspectionSource {
+    pub(crate) resource: Value,
+    pub(crate) stored: bool,
+}
+
+impl InspectionSource {
+    fn read(self, db: &rusqlite::Connection) -> Result<crate::history::SessionRead> {
+        if self.stored {
+            Ok(crate::history::SessionRead::stored(self.resource))
+        } else {
+            crate::session_forks::reading_resource(db, &self.resource)
+        }
+    }
+}
+
+pub(crate) fn inspection_source(
     db: &rusqlite::Connection,
     id: &str,
     conflict_id: Option<&str>,
-) -> Result<Value> {
+) -> Result<InspectionSource> {
     let resource = match crate::local_resources::resource(db, id) {
         Ok(resource) if resource["deleted"] == true => {
             crate::global_skills::local_skill(db, id)?.unwrap_or(resource)
@@ -781,7 +797,23 @@ fn inspection_candidate(
         Err(error) => crate::global_skills::local_skill(db, id)?.ok_or(error)?,
     };
     let Some(conflict_id) = conflict_id else {
-        return Ok(resource);
+        if resource["kind"] == "session" {
+            let shared = db::rows(db,
+                "SELECT r.value FROM resources r WHERE r.id=?1 AND r.project=?2 AND EXISTS (
+                    SELECT 1 FROM conflicts WHERE project=r.project AND json_extract(value,'$.resourceId')=r.id)",
+                &[&id, &resource["projectId"].as_str()],
+            )?.into_iter().next();
+            if let Some(shared) = shared {
+                return Ok(InspectionSource {
+                    resource: shared,
+                    stored: true,
+                });
+            }
+        }
+        return Ok(InspectionSource {
+            resource,
+            stored: false,
+        });
     };
     let project_id = resource["projectId"].as_str().ok_or("Missing project")?;
     let conflict = db::rows(
@@ -799,7 +831,10 @@ fn inspection_candidate(
     {
         return Err("Conflict belongs to another resource".into());
     }
-    Ok(candidate.clone())
+    Ok(InspectionSource {
+        resource: candidate.clone(),
+        stored: true,
+    })
 }
 
 fn inspected_resource(
@@ -807,46 +842,87 @@ fn inspected_resource(
     id: &str,
     conflict_id: Option<&str>,
 ) -> Result<crate::history::SessionRead> {
-    let resource = inspection_candidate(db, id, conflict_id)?;
-    if conflict_id.is_some() {
-        Ok(crate::history::SessionRead::stored(resource))
-    } else {
-        crate::session_forks::reading_resource(db, &resource)
-    }
+    inspection_source(db, id, conflict_id)?.read(db)
 }
 
-/// Parsed conversations for the few sessions a reader pages through at once.
-/// Keyed by resource, conflict preview, and file hashes so new revisions miss.
-type Conversations = Vec<(String, Arc<Vec<session_presentation::Message>>)>;
+/// Conversation and transcript share one translation of the same verified stored
+/// records. Keep only the first transcript page alongside each cached conversation.
+struct Conversation {
+    turns: Vec<session_presentation::Message>,
+    transcript_prefix: Option<Arc<[u8]>>,
+}
+
+type Conversations = Vec<(db::CacheScope, String, Option<String>, Arc<Conversation>)>;
 static CONVERSATIONS: LazyLock<Mutex<Conversations>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn cached_conversation(key: &str) -> Result<Option<Arc<Vec<session_presentation::Message>>>> {
+fn conversation_key(resource: &Value, live: bool) -> String {
+    db::digest(
+        json!([
+            resource["projectId"],
+            resource["resourceId"],
+            resource["source"],
+            resource["files"],
+            live,
+        ])
+        .to_string()
+        .as_bytes(),
+    )
+}
+
+fn cached_conversation(
+    scope: &db::CacheScope,
+    snapshot: &str,
+    conflict: Option<&str>,
+) -> Result<Option<Arc<Conversation>>> {
     Ok(CONVERSATIONS
         .lock()
         .map_err(|_| "Conversation cache unavailable")?
         .iter()
-        .find(|(cached, _)| cached == key)
-        .map(|(_, turns)| turns.clone()))
+        .find(|(s, hash, c, _)| s == scope && hash == snapshot && c.as_deref() == conflict)
+        .map(|(_, _, _, value)| Arc::clone(value)))
+}
+
+pub(crate) fn cached_transcript_prefix(
+    scope: &db::CacheScope,
+    resource: &Value,
+    conflict: Option<&str>,
+) -> Result<Option<Arc<[u8]>>> {
+    Ok(
+        cached_conversation(scope, &conversation_key(resource, false), conflict)?
+            .and_then(|value| value.transcript_prefix.clone()),
+    )
 }
 
 fn conversation_turns(
     snapshot: &crate::history::SessionRead,
-    key: String,
-) -> Result<Arc<Vec<session_presentation::Message>>> {
-    if let Some(turns) = cached_conversation(&key)? {
-        return Ok(turns);
+    scope: db::CacheScope,
+    conflict: Option<String>,
+) -> Result<Arc<Conversation>> {
+    let key = conversation_key(&snapshot.resource, snapshot.is_live());
+    if let Some(value) = cached_conversation(&scope, &key, conflict.as_deref())? {
+        return Ok(value);
     }
-    let turns = Arc::new(session_presentation::conversation_messages(
-        &snapshot.records()?,
-    ));
+    let records = if snapshot.is_live() {
+        snapshot.records()?
+    } else {
+        crate::history::resource_records_with(&snapshot.resource, &scope.blob_reader())?.into()
+    };
+    let messages = crate::session_translation::messages(&records);
+    let prefix = (!snapshot.is_live()
+        && crate::transcript::can_cache_prefix(&snapshot.resource, &records))
+    .then(|| crate::transcript::message_prefix(&messages));
+    let value = Arc::new(Conversation {
+        turns: session_presentation::readable_turns(messages),
+        transcript_prefix: prefix,
+    });
     let mut cache = CONVERSATIONS
         .lock()
         .map_err(|_| "Conversation cache unavailable")?;
     if cache.len() >= 6 {
         cache.remove(0);
     }
-    cache.push((key, turns.clone()));
-    Ok(turns)
+    cache.push((scope, key, conflict, Arc::clone(&value)));
+    Ok(value)
 }
 
 /// One page of readable conversation turns, oldest first. Reads happen off the
@@ -859,24 +935,19 @@ pub async fn session_messages(
     limit: Option<usize>,
 ) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        let db = db::open()?;
-        let resource = inspection_candidate(&db, &id, conflict_id.as_deref())?;
+        let scope = db::CacheScope::current()?;
+        let db = scope.open()?;
+        let source = inspection_source(&db, &id, conflict_id.as_deref())?;
+        let resource = &source.resource;
         if resource["deleted"] == true {
             return Ok(json!({"messages":[],"total":0,"offset":0,"removed":true}));
         }
         if resource["kind"] != "session" {
             return Err("Not a session".into());
         }
-        let key = |resource: &Value| {
-            format!(
-                "{id}:{}:{}",
-                conflict_id.as_deref().unwrap_or_default(),
-                session_snapshot_hash(resource)
-            )
-        };
-        let cached = if conflict_id.is_none() && resource["nativeSession"] == true {
-            cached_conversation(&key(&resource))?.filter(|_| {
-                crate::local_resources::unchanged_session_manifest(&db, &resource).unwrap_or(false)
+        let cached = if !source.stored && resource["nativeSession"] == true {
+            cached_conversation(&scope, &conversation_key(resource, true), None)?.filter(|_| {
+                crate::local_resources::unchanged_session_manifest(&db, resource).unwrap_or(false)
             })
         } else {
             None
@@ -884,14 +955,11 @@ pub async fn session_messages(
         let turns = match cached {
             Some(turns) => turns,
             None => {
-                let snapshot = if conflict_id.is_some() {
-                    crate::history::SessionRead::stored(resource)
-                } else {
-                    crate::session_forks::reading_resource(&db, &resource)?
-                };
-                conversation_turns(&snapshot, key(&snapshot.resource))?
+                let snapshot = source.read(&db)?;
+                conversation_turns(&snapshot, scope, conflict_id)?
             }
         };
+        let turns = &turns.turns;
         let total = turns.len();
         let offset = offset.unwrap_or(0).min(total);
         let limit = limit.unwrap_or(40).clamp(1, 200);
@@ -926,10 +994,8 @@ pub fn inspect_resource(
         let records = snapshot.records()?;
         let transcript = native::transcript(&records);
         if transcript.len() > limit {
-            let session_snapshot = SessionSnapshotDownload {
-                conflict_id,
-                snapshot_hash: session_snapshot_hash(r),
-            };
+            let session_snapshot =
+                SessionSnapshotSelection::hashed(conflict_id, session_snapshot_hash(r));
             return Ok(
                 json!({"content":null,"previous":null,"paths":null,"tooLarge":true,"size":transcript.len(),"sessionSnapshot":session_snapshot}),
             );
@@ -1202,10 +1268,19 @@ pub async fn session_launch_options(
         .map_err(|error| error.to_string())?
 }
 #[tauri::command]
-pub async fn session_handoff_prompt(id: String) -> Result<Value> {
-    tauri::async_runtime::spawn_blocking(move || crate::session_launcher::handoff_prompt(&id))
-        .await
-        .map_err(|error| error.to_string())?
+pub async fn session_handoff_prompt(
+    id: String,
+    session_snapshot: Option<SessionSnapshotSelection>,
+) -> Result<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(selection) = session_snapshot else {
+            return crate::session_launcher::handoff_prompt(&id);
+        };
+        let snapshot = validated_session_snapshot(&db::open()?, &id, selection)?;
+        crate::session_launcher::snapshot_handoff_prompt(&snapshot, &snapshot.resource["revision"])
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 pub async fn resume_session(
@@ -1228,10 +1303,27 @@ pub async fn resume_session(
 }
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionSnapshotDownload {
+pub struct SessionSnapshotSelection {
     #[serde(skip_serializing_if = "Option::is_none")]
     conflict_id: Option<String>,
-    snapshot_hash: String,
+    #[serde(flatten)]
+    version: SessionSnapshotVersion,
+}
+
+impl SessionSnapshotSelection {
+    pub(crate) fn hashed(conflict_id: Option<String>, snapshot_hash: String) -> Self {
+        Self {
+            conflict_id,
+            version: SessionSnapshotVersion::Hash { snapshot_hash },
+        }
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum SessionSnapshotVersion {
+    Hash { snapshot_hash: String },
+    Reviewed { reviewed: Value },
 }
 
 const SESSION_SNAPSHOT_CHANGED: &str = "session_snapshot_changed";
@@ -1239,7 +1331,7 @@ const SESSION_SNAPSHOT_CHANGED: &str = "session_snapshot_changed";
 /// A fork can materialize new history without changing its catalog revision.
 /// Compare the actual session files and provider; title or timestamp edits do
 /// not change the transcript or its ancestry.
-fn session_snapshot_hash(session: &Value) -> String {
+pub(crate) fn session_snapshot_hash(session: &Value) -> String {
     let mut files = session["files"]
         .as_array()
         .into_iter()
@@ -1256,31 +1348,49 @@ fn session_snapshot_hash(session: &Value) -> String {
     db::digest(snapshot.to_string().as_bytes())
 }
 
+fn validated_session_snapshot(
+    db: &rusqlite::Connection,
+    id: &str,
+    snapshot: SessionSnapshotSelection,
+) -> Result<crate::history::SessionRead> {
+    let source = inspection_source(db, id, snapshot.conflict_id.as_deref()).map_err(|error| {
+        if error == CONFLICT_PREVIEW_MISSING {
+            SESSION_SNAPSHOT_CHANGED.into()
+        } else {
+            error
+        }
+    })?;
+    let expected = match snapshot.version {
+        SessionSnapshotVersion::Hash { snapshot_hash } => snapshot_hash,
+        SessionSnapshotVersion::Reviewed { reviewed } => {
+            if !source.stored || source.resource["deleted"] == true {
+                return Err(SESSION_SNAPSHOT_CHANGED.into());
+            }
+            session_snapshot_hash(&reviewed)
+        }
+    };
+    let resource = source.read(db)?;
+    if resource.resource["kind"] != "session" {
+        return Err("Choose a session version".into());
+    }
+    if session_snapshot_hash(&resource.resource) != expected {
+        return Err(SESSION_SNAPSHOT_CHANGED.into());
+    }
+    Ok(resource)
+}
+
 #[tauri::command]
 pub fn export_bundle(
     id: String,
     path: String,
-    session_snapshot: Option<SessionSnapshotDownload>,
+    session_snapshot: Option<SessionSnapshotSelection>,
 ) -> Result<()> {
     let db = db::open()?;
     let path = PathBuf::from(path);
     let Some(snapshot) = session_snapshot else {
         return bundles::export(&db, &id, &path);
     };
-    let resource =
-        inspected_resource(&db, &id, snapshot.conflict_id.as_deref()).map_err(|error| {
-            if error == CONFLICT_PREVIEW_MISSING {
-                SESSION_SNAPSHOT_CHANGED.into()
-            } else {
-                error
-            }
-        })?;
-    if resource.resource["kind"] != "session" {
-        return Err("Choose a session version to download".into());
-    }
-    if session_snapshot_hash(&resource.resource) != snapshot.snapshot_hash {
-        return Err(SESSION_SNAPSHOT_CHANGED.into());
-    }
+    let resource = validated_session_snapshot(&db, &id, snapshot)?;
     bundles::export_snapshot(&db, &resource, &path)
 }
 /// Exports the authorized snapshot, returning true when fresh capture was
@@ -1379,9 +1489,9 @@ pub async fn retry_uploads(project_id: Option<String>) -> Result<()> {
         // resource. Retrying an uncertain request must keep its frozen ID.
         db.execute(
             "UPDATE outbox SET error=NULL WHERE
-                (?1 IS NULL OR (project=?1 AND (error IS NULL OR error NOT GLOB '4[0-9][0-9]:*' OR substr(error,1,3) IN ('401','408','429'))))
+                (?1 IS NULL OR project=?1) AND ((?1 IS NULL AND path<>?4) OR error IS NULL OR error NOT GLOB '4[0-9][0-9]:*' OR substr(error,1,3) IN ('401','408','429'))
                 AND (path<>'/v2/sessions/resolve' OR error IS NULL OR error NOT IN (?2,?3))",
-            rusqlite::params![project_id, sync::SESSION_CONFLICT_CHANGED, sync::PUBLISH_DENIED],
+            rusqlite::params![project_id, sync::SESSION_CONFLICT_CHANGED, sync::PUBLISH_DENIED, crate::selective_sharing::QUEUE_PATH],
         ).map_err(|e| e.to_string())?;
         scope
     };
