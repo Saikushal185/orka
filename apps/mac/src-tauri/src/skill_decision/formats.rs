@@ -8,10 +8,14 @@ enum Field {
     Input,
     Output,
     Title,
+    InputEncoding,
+    OutputEncoding,
+    Validation,
 }
 
 const FORMATS: &[&str] = &[
-    "CSV", "TSV", "JSON", "JSONL", "YAML", "TOML", "XML", "HTML", "Markdown",
+    "CSV", "TSV", "JSON", "JSONL", "YAML", "TOML", "XML", "HTML", "Markdown", "PDF", "PNG", "JPEG",
+    "SVG", "Parquet",
 ];
 const ENCODINGS: &[&str] = &["UTF-8", "UTF-16", "ASCII"];
 
@@ -33,12 +37,38 @@ fn display_name(value: &str) -> bool {
     })
 }
 
+// A MIME type denotes a literal format. Wildcards, parameters and free-text
+// instructions are outside this grammar.
+fn format(value: &str) -> bool {
+    FORMATS.contains(&value)
+        || value.split_once('/').is_some_and(|(kind, subtype)| {
+            matches!(kind, "application" | "audio" | "image" | "text" | "video")
+                && !subtype.is_empty()
+                && subtype.len() <= 127
+                && subtype.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && subtype
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".+-".contains(&c))
+        })
+}
+
 fn field(line: &str) -> Option<Field> {
-    if let Some(value) = line.strip_prefix("Input format: ") {
-        return FORMATS.contains(&value).then_some(Field::Input);
+    for (label, slot) in [
+        ("Input format: ", Field::Input),
+        ("Output format: ", Field::Output),
+        ("Validation format: ", Field::Validation),
+    ] {
+        if let Some(value) = line.strip_prefix(label) {
+            return format(value).then_some(slot);
+        }
     }
-    if let Some(value) = line.strip_prefix("Output format: ") {
-        return FORMATS.contains(&value).then_some(Field::Output);
+    for (label, slot) in [
+        ("Input encoding: ", Field::InputEncoding),
+        ("Output encoding: ", Field::OutputEncoding),
+    ] {
+        if let Some(value) = line.strip_prefix(label) {
+            return ENCODINGS.contains(&value).then_some(slot);
+        }
     }
     let title = line.strip_prefix("title = \"")?.strip_suffix('"')?;
     display_name(title).then_some(Field::Title)
@@ -47,9 +77,9 @@ fn field(line: &str) -> Option<Field> {
 fn instruction(line: &str) -> Option<Field> {
     let words: Vec<_> = line.strip_suffix('.')?.split(' ').collect();
     match words.as_slice() {
-        ["Read", "a" | "one", "file"] => Some(Field::Input),
+        ["Read", "a" | "one", "file"] => Some(Field::InputEncoding),
         ["Read", "a" | "an" | "one", encoding, "file"] if ENCODINGS.contains(encoding) => {
-            Some(Field::Input)
+            Some(Field::InputEncoding)
         }
         ["Write", "a" | "the", "report"] => Some(Field::Output),
         ["Write", "a" | "the", value, "report"] | ["Return" | "Write", value]
@@ -97,9 +127,18 @@ fn parse(text: &str) -> Option<Vec<Line<'_>>> {
                 scope = Some(Field::Output);
                 None
             }
+            "# Validate" | "## Validate" => {
+                scope = Some(Field::Validation);
+                None
+            }
             _ => {
                 let slot = field(body).or_else(|| instruction(body))?;
-                if scope.is_some_and(|expected| expected != slot) || !seen.insert(slot) {
+                let section = match slot {
+                    Field::InputEncoding => Field::Input,
+                    Field::OutputEncoding => Field::Output,
+                    other => other,
+                };
+                if scope.is_some_and(|expected| expected != section) || !seen.insert(slot) {
                     return None;
                 }
                 Some(slot)
@@ -110,6 +149,21 @@ fn parse(text: &str) -> Option<Vec<Line<'_>>> {
             bytes: raw,
             ending,
         });
+    }
+    // Format and encoding on the same stream can constrain each other (a
+    // binary PDF, for example). Leave such combinations outside this rule.
+    if (seen.contains(&Field::Input) && seen.contains(&Field::InputEncoding))
+        || (seen.contains(&Field::Output) && seen.contains(&Field::OutputEncoding))
+    {
+        return None;
+    }
+    // A validator consumes the output. Accept its contract only when the
+    // complete document specifies exactly the same literal format.
+    if seen.contains(&Field::Validation) {
+        let named_format = |label: &str| text.lines().find_map(|line| line.strip_prefix(label));
+        if named_format("Output format: ") != named_format("Validation format: ") {
+            return None;
+        }
     }
     (seen.len() >= 2).then_some(lines)
 }
@@ -136,7 +190,9 @@ pub(super) fn merge(base: &str, versions: &[String]) -> Option<String> {
             *result = new.bytes;
         }
     }
-    Some(merged.concat())
+    let candidate = merged.concat();
+    parse(&candidate)?;
+    Some(candidate)
 }
 
 #[cfg(test)]
@@ -172,6 +228,29 @@ mod tests {
             assert_eq!(reconcile(base, a, b).as_deref(), Some(expected));
             assert_eq!(reconcile(base, b, a).as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn skill_decision_validates_the_complete_format_contract() {
+        let base = "## Input\nInput format: text/csv\n## Output\nOutput format: PDF\n## Validate\nValidation format: PDF";
+        let input = base.replace("text/csv", "text/tab-separated-values");
+        let output = base.replace("PDF", "application/json");
+        let both = input.replace("PDF", "application/json");
+        assert_eq!(
+            reconcile(base, &input, &output).as_deref(),
+            Some(both.as_str())
+        );
+        assert!(reconcile(base, &input, &base.replacen("PDF", "application/json", 1)).is_none());
+        assert!(reconcile(base, &input, &base.replace("PDF", "text/*")).is_none());
+        assert!(reconcile(
+            base,
+            &input,
+            &base.replace(
+                "Input format: text/csv",
+                "Input format: PDF\nInput encoding: UTF-8"
+            )
+        )
+        .is_none());
     }
 
     #[test]

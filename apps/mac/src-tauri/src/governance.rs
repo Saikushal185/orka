@@ -171,7 +171,7 @@ pub fn project(db: &Connection, id: &str) -> Result<Value> {
         .ok_or("Project unavailable".into())
 }
 pub fn latest_draft(db: &Connection, project: &str, resource: &str) -> Result<Option<Value>> {
-    Ok(db::rows(db,"SELECT value FROM drafts WHERE project=? AND json_extract(value,'$.resource.resourceId')=? ORDER BY coalesce(json_extract(value,'$.updatedAt'),json_extract(value,'$.createdAt')) DESC,rowid DESC LIMIT 1", &[&project,&resource])?.into_iter().next())
+    Ok(db::rows(db,"SELECT value FROM drafts WHERE project=? AND json_extract(value,'$.resource.resourceId')=? AND json_extract(value,'$.status') IS NOT 'retained' ORDER BY coalesce(json_extract(value,'$.updatedAt'),json_extract(value,'$.createdAt')) DESC,rowid DESC LIMIT 1", &[&project,&resource])?.into_iter().next())
 }
 pub fn capture(
     db: &Connection,
@@ -634,6 +634,9 @@ fn reset_source(db: &Connection, project_id: &str, events: &Value, p: &Value) ->
                 capture(db, p, &conflict["candidate"], &b["paths"])?;
             }
         }
+        if r["kind"] == "skill" {
+            crate::skill_reconciliation::detach_retained(db, project_id, id)?;
+        }
         for table in ["resources", "bindings"] {
             db.execute(&format!("DELETE FROM {table} WHERE id=?"), [id])
                 .map_err(|e| e.to_string())?;
@@ -1018,6 +1021,7 @@ pub async fn governance_command(action: String, input: Value) -> Result<Value> {
             let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let mut draft=db::rows(&tx,"SELECT value FROM drafts WHERE id=? AND project=?",&[&id,&project_id])?.into_iter().next().ok_or("Draft unavailable")?;
             if draft["status"]=="proposed" {return Err("This suggestion is still pending; review its decision before retrying".into());}
+            if draft["status"] == "retained" {return Err("This snapshot is retained privately".into());}
             let frozen: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE project=? AND json_extract(value,'$.skillImport')=? AND (json_extract(value,'$.automaticSkillMerge')=1 OR outbox.id=?))", params![project_id, id, draft["automaticMergeRequestId"].as_str()], |row| row.get(0)).map_err(|e|e.to_string())?;
             if frozen {return Err("This skill update is queued. Wait for sync before refreshing the draft.".into());}
             draft["requestId"]=Value::Null;draft["submission"]=Value::Null;draft["request"]=Value::Null;draft["status"]=json!("local");
@@ -1037,6 +1041,7 @@ pub async fn governance_command(action: String, input: Value) -> Result<Value> {
                 let (before,before_manifest)=if current["files"].is_array(){preview_files(&current["files"])?}else{(json!({}),json!([]))};
                 return Ok(json!({"draft":draft,"files":files,"manifest":manifest,"beforeManifest":before_manifest,"sourceUnavailable":crate::context_sharing::require_active_source(&p,&draft).is_err(),"related":related,"canPublish":can_publish,"baseRevision":current["revision"].as_u64().unwrap_or(0),"before":before}));
             }
+            if draft["status"] == "retained" {return Err("This snapshot is retained privately".into());}
             crate::context_sharing::require_active_source(&p,&draft)?;
             crate::skill_reconciliation::verify_candidate(&db,&p,&draft)?;
             if let Some(files) = input.get("reviewedFiles") {

@@ -20,3 +20,5 @@ node tests/decision-replay/skills.mjs "$work/native.json" --live
 ```
 
 The offline result scores deterministic queued or installed bytes against acceptable complete documents. In the optional live run, JEV sees only synthetic inputs and the exact two-sided candidate that native reconciliation placed in review. The scorer gives credit for a model-approved candidate only when it matches the fixture's accepted result. The app never sends skill bodies to JEV as part of this feature. A failed provider request stays unresolved and causes the replay to exit unsuccessfully.
+
+For an unresolved publisher skill, `retained` counts the exact private versions saved without a prompt. These rows also count as deferred in the content-resolution score. A quiet hold earns no credit for a merge.

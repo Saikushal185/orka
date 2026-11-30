@@ -1182,6 +1182,42 @@ fn reviewed_skill_removal_preserves_local_edits_and_legacy_cache_detaches() {
 }
 
 #[test]
+fn quiet_memory_hold_is_hidden_from_agent_context_until_pull_clears_it() {
+    let f = governed_fixture();
+    let memory = shared(
+        &f,
+        "memory",
+        "claude/runtime.md",
+        "Reports use runtime 24.\n",
+    );
+    persist(&f, &memory);
+    let mut derived = shared(&f, "memory", "claude/derived.md", "Derived usage hint.\n");
+    derived["contextSources"] = json!([memory["resourceId"]]);
+    persist(&f, &derived);
+    let queued = json!({"id":"attempt","project":f.project["id"],"value":{"resource":memory}});
+    let mut receipt = json!({"event":{"resource":memory,"conflicts":[]},"memoryDecision":{"requestId":"another","status":"held","withholdContext":false}});
+    assert!(crate::context_sharing::memory_outcome(&queued, &receipt).is_err());
+    receipt["memoryDecision"]["requestId"] = queued["id"].clone();
+    let outcome = crate::context_sharing::memory_outcome(&queued, &receipt).unwrap();
+    assert_eq!(outcome, Some("held"));
+    let context = || governance::context(&f.db, &f.project, &f.root).unwrap().0;
+    crate::memory_upload_review::apply_memory_event(&f.db, &receipt, outcome).unwrap();
+    assert!(context().contains("Reports use runtime 24"));
+    receipt["memoryDecision"]["withholdContext"] = json!(true);
+    crate::memory_upload_review::apply_memory_event(&f.db, &receipt, outcome).unwrap();
+    assert!(!context().contains("Reports use runtime 24"));
+    assert!(!context().contains("Derived usage hint"));
+    assert!(governance::resource(&f.db, memory["resourceId"].as_str().unwrap()).is_ok());
+    db::set(
+        &f.db,
+        &format!("held-memory-ids:{}", f.project["id"].as_str().unwrap()),
+        &json!([]),
+    )
+    .unwrap();
+    assert!(context().contains("Reports use runtime 24"));
+}
+
+#[test]
 fn private_candidates_deduplicate_and_scoped_supersession_keeps_other_contexts() {
     let f = governed_fixture();
     let mut old = shared(

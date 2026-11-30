@@ -5,16 +5,16 @@
     "toolchain": "1.27.4"
   },
   "repository": "https://github.com/quaylabshq/orka-api",
-  "commit": "9505e44ca0063102194a0e774ed248667e743f03",
+  "commit": "ca764bc3103a3d1aa7895405b6fe1a9cd12e9fc6",
   "packages": [
     {
       "name": "@portable/protocol",
-      "version": "0.7.17-owner-review.9505e44",
-      "file": "portable-protocol-0.7.17-owner-review.9505e44.tgz",
-      "sha256": "f7a8d8eb45eb6525e6d7f3b4f9c93606a0fda6294984e70032f8f8576b743d54",
-      "integrity": "sha512-hRoRyiepD+BjlobTUSqM0MGFbqrEfUDT4bsaOumvy4ftED6ZDR+dUsrCRLutMfX/oa9mTpeMpcLpqEEBoqIeZQ=="
+      "version": "0.7.17-quiet-holds.ca764bc",
+      "file": "portable-protocol-0.7.17-quiet-holds.ca764bc.tgz",
+      "sha256": "7b43c0c1cba9eb480de120437513da5361e316673643a0524e33c58804d43c79",
+      "integrity": "sha512-sbtjDMNJuwC7rAc+e2qG7WNAnM2YwV+1YgarkSnZ8oUADEAwZ6jsv75akLWuvcD90vouPJlHhZp43RPNYs0QeA=="
     }
   ],
   "candidate": true,
-  "sourceTreeSha256": "da7d9b60fa2ca12eada644af66fdc4f6377007471cd18843824649388effe187"
+  "sourceTreeSha256": "b2afc269f87af7570590f502fa6974259ddce62c1f1b2a8de921661ff61b8d05"
 }

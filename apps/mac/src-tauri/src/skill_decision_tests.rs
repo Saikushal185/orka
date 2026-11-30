@@ -211,7 +211,12 @@ fn skill_decision_holds_delayed_ack_and_keeps_later_local_edits() {
     .unwrap();
     f.db.execute("DELETE FROM outbox WHERE id=?", [row["id"].as_str()])
         .unwrap();
-    assert!(sync::materialize(&f.db, &f.project, &shared).is_err());
+    sync::materialize(&f.db, &f.project, &shared).unwrap();
+    assert_eq!(
+        indexer::binding(&f.db, shared["resourceId"].as_str().unwrap()).unwrap()
+            ["installationState"],
+        "retained"
+    );
     assert_eq!(fs::read_to_string(claude).unwrap(), later);
     assert_eq!(fs::read_to_string(agents).unwrap(), BASE);
 }
@@ -603,6 +608,104 @@ fn skill_decision_reconsiders_old_private_preview_but_preserves_rejection() {
     }
 }
 
+#[test]
+fn skill_decision_retains_competing_versions_and_reconsiders_a_new_revision() {
+    let (f, mut shared, a, b) = setup("Read notes.", "Read one file.", "Delete notes.", "publish");
+    let id = shared["resourceId"].as_str().unwrap().to_owned();
+    let mut local = shared.clone();
+    local["files"][0]["hash"] = json!(db::blob(b"Delete notes.").unwrap());
+    local["files"][0]["size"] = json!(13);
+    let prior = governance::capture(&f.db, &f.project, &local, &json!([b.parent()])).unwrap();
+    let submitted = json!({"id":"proposal","status":"proposed","resource":local,"requestId":"open","paths":[b.parent()]});
+    db::upsert(
+        &f.db,
+        "drafts",
+        "proposal",
+        f.project["id"].as_str().unwrap(),
+        &submitted,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        sync::materialize(&f.db, &f.project, &shared).unwrap();
+        indexer::scan(&f.db, &f.project).unwrap();
+        crate::skill_reconciliation::queue_verified(&f.db, &f.project).unwrap();
+    }
+    let rows = db::rows(
+        &f.db,
+        "SELECT value FROM drafts WHERE json_extract(value,'$.status')='retained'",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let status = |key: &str| {
+        f.db.query_row(
+            "SELECT json_extract(value,'$.status') FROM drafts WHERE id=?",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(status(&prior), "dismissed");
+    assert_eq!(status("proposal"), "proposed");
+    let archived = &rows[0];
+    assert_eq!(
+        db::blob_read(archived["baseFiles"][0]["hash"].as_str().unwrap()).unwrap(),
+        b"Read notes."
+    );
+    assert_eq!(
+        db::blob_read(archived["sharedFiles"][0]["hash"].as_str().unwrap()).unwrap(),
+        b"Read one file."
+    );
+    assert_eq!(
+        db::blob_read(archived["mirrors"][1]["files"][0]["hash"].as_str().unwrap()).unwrap(),
+        b"Delete notes."
+    );
+    assert!(archived["candidateFiles"].is_null());
+    assert_eq!(fs::read(&a).unwrap(), b"Read notes.");
+    assert_eq!(fs::read(&b).unwrap(), b"Delete notes.");
+    assert_eq!(
+        crate::context_sharing::queue(&f.db, &f.project, archived["id"].as_str().unwrap()).unwrap()
+            ["status"],
+        "retained"
+    );
+    assert!(f.outbox().is_empty());
+    assert!(db::rows(&f.db, "SELECT json_quote(error) FROM errors", &[])
+        .unwrap()
+        .is_empty());
+    assert_eq!(indexer::binding(&f.db, &id).unwrap()["base"]["revision"], 1);
+    shared["revision"] = json!(3);
+    shared["files"] = archived["mirrors"][1]["files"].clone();
+    persist(&f, &shared);
+    sync::materialize(&f.db, &f.project, &shared).unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"Delete notes.");
+    assert_eq!(indexer::binding(&f.db, &id).unwrap()["base"]["revision"], 3);
+    assert!(f.outbox().is_empty());
+}
+
+#[test]
+fn skill_decision_revocation_keeps_only_divergent_local_versions_in_private_history() {
+    let (f, shared, _, _) = setup("Base.", "Shared only.", "Local only.", "publish");
+    sync::materialize(&f.db, &f.project, &shared).unwrap();
+    governance::reset(&f.db, f.project["id"].as_str().unwrap(), &json!([])).unwrap();
+    let rows = db::rows(
+        &f.db,
+        "SELECT value FROM drafts WHERE json_extract(value,'$.status')='retained'",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let record = &rows[0];
+    assert!(
+        record["baseFiles"].is_null()
+            && record["sharedFiles"].is_null()
+            && record["candidateFiles"].is_null()
+    );
+    assert_eq!(record["mirrors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        db::blob_read(record["resource"]["files"][0]["hash"].as_str().unwrap()).unwrap(),
+        b"Local only."
+    );
+}
 /// Replays frozen synthetic skill rows against native materialization and the actual publish queue.
 /// Input fixtures are trusted test data. The destination contains the synthetic candidate text.
 #[test]
@@ -640,7 +743,10 @@ fn skill_decision_backtest() {
             row["incoming"].as_str().unwrap(),
             "publish",
         );
-        let installed = sync::materialize(&f.db, &f.project, &shared).is_ok();
+        let result = sync::materialize(&f.db, &f.project, &shared);
+        let binding = indexer::binding(&f.db, shared["resourceId"].as_str().unwrap()).unwrap();
+        let held = binding["installationState"] == "retained";
+        let installed = result.is_ok() && !held;
         crate::skill_reconciliation::queue_verified(&f.db, &f.project).unwrap();
         let queued = f.outbox();
         if let Some(request) = queued.first() {
@@ -655,6 +761,23 @@ fn skill_decision_backtest() {
             assert_eq!(a, fs::read_to_string(claude).unwrap());
             report["disposition"] = json!("installed");
             report["candidate"] = json!(a);
+        } else if held {
+            let archived = db::rows(
+                &f.db,
+                "SELECT value FROM drafts WHERE json_extract(value,'$.status')='retained'",
+                &[],
+            )
+            .unwrap();
+            assert_eq!(archived.len(), 1);
+            assert_eq!(fs::read_to_string(&claude).unwrap(), row["incoming"]);
+            assert_eq!(fs::read_to_string(&agents).unwrap(), row["base"]);
+            assert!(f.outbox().is_empty());
+            assert!(result.is_ok());
+            report["retained"] = json!(true);
+            if let Some(hash) = archived[0]["candidateFiles"][0]["hash"].as_str() {
+                report["candidate"] =
+                    json!(String::from_utf8(db::blob_read(hash).unwrap()).unwrap());
+            }
         } else if let Some(draft) = db::rows(
             &f.db,
             "SELECT value FROM drafts WHERE json_extract(value,'$.status')='local'",

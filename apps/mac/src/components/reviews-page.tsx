@@ -343,13 +343,16 @@ export function ReviewsPage({
   const requestState = JSON.stringify(
     (state.reviewRequests ?? [])
       .filter((item) => item.projectId === project.id)
-      .map(({ id, status, canReview, previewHash, policyRevision }) => [
-        id,
-        status,
-        canReview,
-        previewHash,
-        policyRevision,
-      ])
+      .map(
+        ({ id, status, canReview, retained, previewHash, policyRevision }) => [
+          id,
+          status,
+          canReview,
+          retained,
+          previewHash,
+          policyRevision,
+        ],
+      )
       .sort((left, right) => String(left[0]).localeCompare(String(right[0]))),
   );
   useEffect(() => {
@@ -398,10 +401,12 @@ export function ReviewsPage({
   };
   const members = catalog?.members ?? [];
   // The decision response is authoritative even if reading the catalog fails.
-  const requests = (catalog?.requests ?? []).map((item) => {
-    const outcome = decision(item).outcome;
-    return outcome ? { ...item, ...outcome } : item;
-  });
+  const requests = (catalog?.requests ?? [])
+    .filter((item) => !(isMemoryConflict(item) && item.retained))
+    .map((item) => {
+      const outcome = decision(item).outcome;
+      return outcome ? { ...item, ...outcome } : item;
+    });
   useEffect(() => {
     if (catalog) reviewDecisions.confirm(scope, catalog.requests);
   }, [scope, catalog, settled]);

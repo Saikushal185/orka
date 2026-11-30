@@ -465,6 +465,7 @@ pub(crate) async fn replay_owner_decision(
     db: &Connection,
     owner: &str,
     queued: &Value,
+    mode: crate::memory_upload_review::MemoryPush,
 ) -> Result<Value> {
     let (origin, _) = authorization(db, queued)?
         .filter(|(_, receipt)| awaiting_owner(receipt))
@@ -473,7 +474,7 @@ pub(crate) async fn replay_owner_decision(
         owner,
         &origin,
         "POST",
-        "/v2/sharing/selected?memoryDecision=1",
+        mode.selected_path(),
         Some(&queued["value"]),
     )
     .await
@@ -700,7 +701,8 @@ pub async fn send(db: &Connection, owner: &str, queued: &Value) -> Result<Value>
             owner,
             &origin,
             "POST",
-            "/v2/sharing/selected?memoryDecision=1",
+            crate::memory_upload_review::MemoryPush::from_capabilities(&capabilities)
+                .selected_path(),
             Some(&queued["value"]),
         )
         .await?
@@ -774,11 +776,14 @@ pub fn complete(db: &Connection, queued: &Value, result: &Value) -> Result<bool>
     let status = match (status, outcome) {
         ("published", Some(status)) => status,
         ("rejected", Some("rejected")) => "rejected",
-        ("rejected", _) | (_, Some(_)) => return Err("Invalid selected memory decision".into()),
+        ("held", Some("held")) => "held",
+        ("rejected" | "held", _) | (_, Some(_)) => {
+            return Err("Invalid selected memory decision".into())
+        }
         (status, None) => status,
     };
     match status {
-        "published" | "conflict" | "rejected" => {
+        "published" | "conflict" | "rejected" | "held" => {
             let actual = &result["receipt"]["event"]["resource"];
             let selected = &queued["value"]["resource"];
             if actual["resourceId"] != selected["resourceId"]
@@ -802,7 +807,7 @@ pub fn complete(db: &Connection, queued: &Value, result: &Value) -> Result<bool>
             {
                 return Err("Conflict receipt did not retain the selected snapshot".into());
             }
-            sync::apply_event(db, &result["receipt"]["event"])?;
+            crate::memory_upload_review::apply_memory_event(db, &result["receipt"], outcome)?;
             if status == "published"
                 && actual["source"] != "pi"
                 && actual["resourceId"] == receipt["localResourceId"]
@@ -858,7 +863,7 @@ pub fn complete(db: &Connection, queued: &Value, result: &Value) -> Result<bool>
         }
         _ => return Err("Invalid selected share receipt".into()),
     }
-    if status != "rejected"
+    if !matches!(status, "held" | "rejected")
         && (status != "review_closed" || result["request"]["status"] == "approved")
     {
         supersede_refused(db, &receipt)?;

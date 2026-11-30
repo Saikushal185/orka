@@ -512,7 +512,7 @@ pub(crate) fn queue_in(
     };
     if matches!(
         draft["status"].as_str(),
-        Some("proposed" | "published" | "approved" | "dismissed")
+        Some("proposed" | "published" | "approved" | "dismissed" | "retained")
     ) {
         return Ok(json!({"status":draft["status"]}));
     }
@@ -716,7 +716,7 @@ pub async fn share(
     owner: &str,
     origin: &str,
     queued: &Value,
-    memory_decisions: bool,
+    memory_decisions: crate::memory_upload_review::MemoryPush,
 ) -> Result<Option<Value>> {
     if !crate::memory_upload::begin_dispatch(db, queued)? {
         return Ok(None);
@@ -772,6 +772,9 @@ pub(crate) fn memory_outcome(queued: &Value, receipt: &Value) -> Result<Option<&
             Ok(Some("published"))
         }
         Some("rejected") => Ok(Some("rejected")),
+        Some("held") if crate::memory_upload::learned(&queued["value"]["resource"]) => {
+            Ok(Some("held"))
+        }
         _ => Err("Invalid terminal memory decision".into()),
     }
 }
@@ -858,13 +861,13 @@ pub fn complete(db: &Connection, queued: &Value, receipt: &Value) -> Result<()> 
         if resource["projectId"] != project_id
             || resource["resourceId"] != queued["value"]["resource"]["resourceId"]
             || resource["kind"] != queued["value"]["resource"]["kind"]
-            || (resource["deleted"] == true && outcome != Some("rejected"))
+            || (resource["deleted"] == true && !matches!(outcome, Some("rejected" | "held")))
             || (resource["kind"] == "skill"
                 && resource["files"] != queued["value"]["resource"]["files"])
         {
             return Err("Published resource differs from the queued context".into());
         }
-        crate::sync::apply_event(db, &receipt["event"])?;
+        crate::memory_upload_review::apply_memory_event(db, receipt, outcome)?;
         if retired {
             draft["retiredMemoryUploads"][id] = json!({"change":queued["value"],"status":outcome.unwrap_or("published"),"revision":resource["revision"]});
         } else {

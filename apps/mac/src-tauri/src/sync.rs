@@ -1274,7 +1274,7 @@ fn automatic_skill_binding(
         use crate::skill_reconciliation::{reconcile, Outcome};
         match reconcile(db, project, resource, &mut binding, &copies)? {
             Outcome::Install => {}
-            Outcome::Queued => return Ok(None),
+            Outcome::Queued | Outcome::Retained => return Ok(None),
             Outcome::Review => return Err(crate::skill_reconciliation::LOCAL_EDITS.into()),
         }
     }
@@ -1896,6 +1896,11 @@ async fn pull(owner: &str, db: &mut rusqlite::Connection, project: &str, name: &
             .cloned()
             .unwrap_or_else(|| json!([]));
         db::set(&tx, &format!("requests:{project}"), &requests)?;
+        if let Some(held) = response.get("heldMemoryIds") {
+            let ids: Vec<String> =
+                serde_json::from_value(held.clone()).map_err(|_| "Invalid held memory IDs")?;
+            db::set(&tx, &format!("held-memory-ids:{project}"), &json!(ids))?;
+        }
         crate::governance::reconcile_request_page(
             &tx,
             project,
@@ -2761,12 +2766,12 @@ impl<'a> SyncPass<'a> {
         let blocked_projects = &mut self.blocked;
         let mut outbox = ProjectOutbox::open(db, project)?;
         let mut queued = outbox.eligible(db, p)?;
-        let mut memory_decisions = None;
         let origin = db::get(db, "config")?["apiUrl"]
             .as_str()
             .unwrap_or("")
             .to_owned();
-        crate::memory_upload_review::refresh_waiting(db, owner, p, &mut queued).await?;
+        let mut memory_decisions =
+            crate::memory_upload_review::refresh_waiting(db, owner, p, &mut queued).await?;
         deferred.extend(
             queued
                 .iter()
@@ -2886,7 +2891,7 @@ impl<'a> SyncPass<'a> {
                 ) && memory_decisions.is_none()
                 {
                     memory_decisions =
-                        Some(crate::memory_upload_review::supports(owner, &origin).await?);
+                        Some(crate::memory_upload_review::supported(owner, &origin).await?);
                 }
                 if q["path"] == crate::context_sharing::QUEUE_PATH
                     || q["path"] == crate::global_skills::IMPORT_PATH
@@ -2913,13 +2918,16 @@ impl<'a> SyncPass<'a> {
                         owner,
                         &origin,
                         &q,
-                        memory_decisions == Some(true),
+                        memory_decisions.unwrap_or_default(),
                     )
                     .await;
                 }
-                if q["path"] == "/v2/sync/push" && memory_decisions == Some(true) {
+                let mode = memory_decisions.unwrap_or_default();
+                if q["path"] == "/v2/sync/push"
+                    && mode != crate::memory_upload_review::MemoryPush::Legacy
+                {
                     crate::memory_upload_review::preserve_direct(db, &q)?;
-                    return crate::memory_upload_review::push(owner, &origin, &input, true)
+                    return crate::memory_upload_review::push(owner, &origin, &input, mode)
                         .await
                         .map(Some);
                 }
@@ -2959,8 +2967,10 @@ impl<'a> SyncPass<'a> {
                         {
                             crate::context_sharing::complete(&tx, &q, &receipt)?;
                         } else {
-                            crate::context_sharing::memory_outcome(&q, &receipt)?;
-                            apply_event(&tx, &receipt["event"])?;
+                            let outcome = crate::context_sharing::memory_outcome(&q, &receipt)?;
+                            crate::memory_upload_review::apply_memory_event(
+                                &tx, &receipt, outcome,
+                            )?;
                         }
                         acknowledge_session(
                             &tx,

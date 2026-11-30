@@ -14,7 +14,7 @@ use std::{
 pub(crate) const LOCAL_EDITS: &str =
     "Local skill edits preserved; resolve them before applying the shared update";
 
-const SKILL_DECISION_VERSION: u64 = 2;
+const SKILL_DECISION_VERSION: u64 = 3;
 
 type Copy<'a> = (&'a PathBuf, Value);
 
@@ -69,6 +69,27 @@ fn retire_candidates(
     )
     .map(|_| ())
     .map_err(|error| error.to_string())
+}
+
+// Background capture can predate the shared revision that creates the hold.
+// Its exact local files are already in the private snapshot. Keep independently
+// submitted proposals and other local versions in their original state.
+fn archive_retained_captures(
+    db: &Connection,
+    project: &str,
+    resource: &str,
+    copies: &[Copy<'_>],
+) -> Result<()> {
+    let manifests = copies.iter().map(|(_, files)| files).collect::<Vec<_>>();
+    db.execute(
+        "UPDATE drafts SET value=json_set(value,'$.status','dismissed','$.dismissalReason','superseded','$.archivedAt',?1)
+         WHERE project=?2 AND json_extract(value,'$.resource.resourceId')=?3
+           AND json_extract(value,'$.status')='local' AND json_type(value,'$.paths')='array'
+           AND json_extract(value,'$.submission') IS NULL AND json_extract(value,'$.requestId') IS NULL
+           AND json_extract(value,'$.lastRejectedSubmission') IS NULL
+           AND json_extract(value,'$.resource.files') IN (SELECT value FROM json_each(?4))",
+        params![db::now(), project, resource, json!(manifests).to_string()],
+    ).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn guard_path(path: &Path) -> String {
@@ -222,6 +243,26 @@ fn own_published_version(db: &Connection, project: &str, shared: &Value) -> Resu
     .map_err(|error| error.to_string())
 }
 
+/// Once read access is revoked, the private archive owns only divergent local
+/// work. Drop the accepted/base snapshots and candidates derived from them.
+pub(crate) fn detach_retained(db: &Connection, project: &str, resource: &str) -> Result<()> {
+    for mut record in db::rows(db, "SELECT value FROM drafts WHERE project=? AND json_extract(value,'$.resource.resourceId')=? AND json_extract(value,'$.status')='retained' AND json_type(value,'$.sharedFiles')='array'", &[&project,&resource])? {
+        let id = record["id"].as_str().ok_or("Missing retained skill ID")?.to_owned();
+        let mut mirrors = record["mirrors"].as_array().cloned().unwrap_or_default();
+        mirrors.retain(|m| m["files"] != record["baseFiles"] && m["files"] != record["sharedFiles"] && m["files"].as_array().is_some_and(|files| !files.is_empty()));
+        if let Some(first) = mirrors.first() {
+            record["resource"]["files"] = first["files"].clone();
+            record["mirrors"] = json!(mirrors);
+            let fields = record.as_object_mut().ok_or("Invalid retained skill")?;
+            for key in ["baseFiles","sharedFiles","candidateFiles"] {fields.remove(key);}
+            db::upsert(db,"drafts",&id,project,&record)?;
+        } else {
+            db.execute("DELETE FROM drafts WHERE id=? AND project=?", params![id,project]).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// The background scanner normally chooses a single edited mirror for publication.
 /// A new shared revision or two independently edited mirrors require reconciliation
 /// first, even on a project that normally publishes skills automatically.
@@ -326,6 +367,7 @@ pub(crate) fn defer_scan(
 pub(crate) enum Outcome {
     Install,
     Queued,
+    Retained,
     Review,
 }
 
@@ -353,9 +395,23 @@ pub(crate) fn reconcile(
             return Ok(Outcome::Queued);
         }
     }
+    let can_retain = project["governed"] == true
+        && project["sharing"]["skill"] == true
+        && shared["access"]["mode"] == "publish"
+        && shared["deleted"] != true
+        && base.is_some()
+        && binding["keptLocalSkill"].is_null();
     if binding["skillReviewFingerprint"] == fingerprint {
         if binding["skillDecisionVersion"] == SKILL_DECISION_VERSION {
-            return Ok(Outcome::Review);
+            if binding["installationState"] == "retained" && can_retain {
+                archive_retained_captures(db, project_id, id, copies)?;
+                return Ok(Outcome::Retained);
+            }
+            if binding["installationState"] != "retained"
+                && binding["skillRetentionEligible"] == can_retain
+            {
+                return Ok(Outcome::Review);
+            }
         }
         // A new policy may reconsider a private preview, but a definitive
         // rejection of the same inputs still belongs to the owner.
@@ -411,6 +467,40 @@ pub(crate) fn reconcile(
         .unchecked_transaction()
         .map_err(|error| error.to_string())?;
     hold_unsent_drafts(&tx, project_id, id)?;
+    let base_files = base.map(|b| b["files"].clone());
+    binding["skillRetentionEligible"] = json!(can_retain);
+    if can_retain && !automatic {
+        // Reuse the local draft store for an immutable record of the exact
+        // inputs (and any clean text candidate). The private record is never
+        // eligible for sync or installation.
+        let key = json!(["retained_skill", project_id, id, fingerprint]).to_string();
+        let draft_id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, key.as_bytes()).to_string();
+        let mut resource = shared.clone();
+        if let Some(files) = &candidate {
+            resource["files"] = files.clone();
+        }
+        let record = json!({
+            "id":draft_id, "projectId":project_id, "status":"retained", "createdAt":db::now(),
+            "baseRevision":shared["revision"], "resource":resource, "candidateFiles":candidate,
+            "baseFiles":base_files, "sharedFiles":shared["files"],
+            "mirrors":copies.iter().map(|(path, files)| json!({"path":path,"files":files})).collect::<Vec<_>>(),
+        });
+        tx.execute(
+            "INSERT OR IGNORE INTO drafts VALUES(?1,?2,?3)",
+            params![draft_id, project_id, record.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        retire_candidates(&tx, project_id, id, None)?;
+        archive_retained_captures(&tx, project_id, id, copies)?;
+        binding["installationState"] = json!("retained");
+        binding["availableRevision"] = shared["revision"].clone();
+        binding["skillReviewFingerprint"] = json!(fingerprint);
+        binding["skillDecisionVersion"] = json!(SKILL_DECISION_VERSION);
+        clear_review_errors(&tx, project, shared)?;
+        db::upsert(&tx, "bindings", id, project_id, binding)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(Outcome::Retained);
+    }
     let retained = if let Some(files) = candidate {
         let existing: bool = tx
             .query_row(

@@ -154,9 +154,9 @@ an incoming instruction change still requires local review.
 
 ### Queued memory edits
 
-If a learned-memory edit is too large to consolidate automatically, a compatible service sends it to the project owner in **Reviews**. The last accepted revision stays available while the decision is pending. After the owner chooses, Sync retrieves the result for that upload.
+Orka can keep facts that apply to different environments. A memory created as an exact copy of a designated source can follow a verified revision of that source. When the evidence leaves a conflict open, the service saves both versions and sync continues without an owner prompt. The accepted file stays available in history. Orka omits disputed publisher memories and memories that depend on them from new agent context until the evidence settles the conflict. A suggestion still follows the project’s sharing permissions.
 
-On an older service, open **Sync → Review upload** to see the saved snapshot. Choose **Keep as private draft** to retain it on this Mac for revision, or **Retry after upgrade** to send the same snapshot once the service supports owner review. Other items can continue syncing while the edit waits.
+Older services may show the edit in **Reviews** or keep an oversized upload on this Mac. When the service gains support for quiet holds, Sync retries the saved snapshot automatically.
 
 ### Opt-in project sharing
 

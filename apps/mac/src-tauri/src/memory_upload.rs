@@ -287,7 +287,12 @@ pub fn refresh(draft: &mut Value, requests: &[Value], pulled: bool) -> bool {
                 && r["resourceId"] == entry["change"]["resource"]["resourceId"]
                 && r["projectId"] == entry["change"]["projectId"]
         }) {
-            if request["decisionKind"] == "memory_conflict" && request["status"] == "stale" {
+            if request["decisionKind"] == "memory_conflict"
+                && request["retained"] == true
+                && request["status"] == "rejected"
+            {
+                Some("held")
+            } else if request["decisionKind"] == "memory_conflict" && request["status"] == "stale" {
                 Some("pending")
             } else {
                 request["status"]

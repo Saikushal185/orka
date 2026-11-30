@@ -937,7 +937,7 @@ fn replaced_learned_memory_cannot_send_its_blobs_or_publish_a_scheduled_snapshot
             "no network access",
             "https://example.invalid",
             &first,
-            false
+            crate::memory_upload_review::MemoryPush::Legacy
         ))
         .unwrap()
         .is_none());

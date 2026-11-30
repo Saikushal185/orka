@@ -44,6 +44,7 @@ export function skillDraft(
   const draft = (state.drafts ?? [])
     .filter(
       (draft) =>
+        draft.status !== "retained" &&
         draft.projectId === resource.projectId &&
         draft.resource.resourceId === resource.resourceId,
     )

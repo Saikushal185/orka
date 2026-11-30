@@ -318,11 +318,12 @@ pub(crate) async fn retry(db: &Connection, input: &Value) -> Result<Value> {
         if preview["result"].is_object() {
             return finish_memory_review(db, input, false);
         }
-        if !crate::memory_upload_review::supports(
+        if crate::memory_upload_review::supported(
             input["accountId"].as_str().ok_or("Sign in required")?,
             input["serviceOrigin"].as_str().ok_or("Choose a service")?,
         )
         .await?
+            == crate::memory_upload_review::MemoryPush::Legacy
         {
             return Err("Update the Orka service to support owner review, or keep the snapshot as a private draft.".into());
         }

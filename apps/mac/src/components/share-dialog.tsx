@@ -111,6 +111,7 @@ export function fileSize(bytes: number) {
 
 const shareNotices = {
   published: { title: "Shared with team", kind: "success" },
+  held: { title: "Memory edit saved separately", kind: "info" },
   conflict: { title: "Someone changed it first", kind: "warning" },
   queued: { title: "Queued to share", kind: "queued" },
 } satisfies Record<string, ToastInput>;
@@ -308,8 +309,8 @@ export function ShareDialog({
         else notify(shareNotices[result.status]);
         return;
       }
-      if (result.status === "published") {
-        notify(shareNotices.published);
+      if (result.status === "published" || result.status === "held") {
+        notify(shareNotices[result.status]);
         onClose();
       } else if (result.status === "conflict")
         setPhase({ step: "conflict", requestId: result.requestId });

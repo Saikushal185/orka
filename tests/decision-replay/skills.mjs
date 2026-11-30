@@ -56,6 +56,7 @@ async function veto(state) {
 }
 
 const counts = () => ({ correct: 0, wrong: 0, deferred: 0, failures: 0 });
+let retained = 0;
 const deterministic = counts(),
   withVeto = counts(),
   timings = [],
@@ -81,6 +82,7 @@ for (const [i, row] of native.entries()) {
   const quality = expected[c.id].includes(row.candidate) ? "correct" : "wrong";
   const local = accepted ? quality : "deferred";
   deterministic[local]++;
+  if (row.retained) retained++;
   let shadow = local;
   if (
     mode &&
@@ -105,7 +107,7 @@ for (const [i, row] of native.entries()) {
   withVeto[shadow]++;
   results.push({
     id: c.id,
-    disposition: row.disposition,
+    disposition: row.retained ? "retained" : row.disposition,
     local,
     ...(mode && { shadow }),
   });
@@ -120,6 +122,7 @@ console.log(
       excluded,
       controls,
       deterministic,
+      retained,
       ...(mode && {
         withVeto,
         providerCalls: timings.length,

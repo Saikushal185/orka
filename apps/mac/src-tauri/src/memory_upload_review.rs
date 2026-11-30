@@ -34,10 +34,37 @@ pub(crate) fn preserve_direct(db: &Connection, row: &Value) -> db::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn supports(owner: &str, origin: &str) -> db::Result<bool> {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MemoryPush {
+    #[default]
+    Legacy,
+    OwnerReview,
+    QuietHold,
+}
+
+impl MemoryPush {
+    pub(crate) fn from_capabilities(capabilities: &Value) -> Self {
+        if capabilities["memoryHold"] == 1 {
+            Self::QuietHold
+        } else if capabilities["memoryDecisionPush"] == 1 {
+            Self::OwnerReview
+        } else {
+            Self::Legacy
+        }
+    }
+
+    pub(crate) fn selected_path(self) -> &'static str {
+        match self {
+            Self::QuietHold => "/v2/sharing/selected?memoryDecision=2",
+            _ => "/v2/sharing/selected?memoryDecision=1",
+        }
+    }
+}
+
+pub(crate) async fn supported(owner: &str, origin: &str) -> db::Result<MemoryPush> {
     match sync::api_at(owner, origin, "GET", "/v2/projects/capabilities", None).await {
-        Ok(capabilities) => Ok(capabilities["memoryDecisionPush"] == 1),
-        Err(error) if error.starts_with("404:") => Ok(false),
+        Ok(capabilities) => Ok(MemoryPush::from_capabilities(&capabilities)),
+        Err(error) if error.starts_with("404:") => Ok(MemoryPush::Legacy),
         Err(error) => Err(error),
     }
 }
@@ -46,14 +73,50 @@ pub(crate) async fn push(
     owner: &str,
     origin: &str,
     change: &Value,
-    supported: bool,
+    mode: MemoryPush,
 ) -> db::Result<Value> {
-    let path = if supported && learned("/v2/sync/push", &change["resource"]) {
-        "/v2/sync/push?memoryDecision=1"
+    let path = if learned("/v2/sync/push", &change["resource"]) {
+        match mode {
+            MemoryPush::Legacy => "/v2/sync/push",
+            MemoryPush::OwnerReview => "/v2/sync/push?memoryDecision=1",
+            MemoryPush::QuietHold => "/v2/sync/push?memoryDecision=2",
+        }
     } else {
         "/v2/sync/push"
     };
     sync::api_at(owner, origin, "POST", path, Some(change)).await
+}
+
+/// A verified held receipt can arrive before the next pull refreshes the full hold list.
+pub(crate) fn apply_memory_event(
+    db: &Connection,
+    receipt: &Value,
+    outcome: Option<&str>,
+) -> db::Result<()> {
+    let event = &receipt["event"];
+    sync::apply_event(db, event)?;
+    if outcome == Some("held") && receipt["memoryDecision"]["withholdContext"] == true {
+        let resource = &event["resource"];
+        let key = format!(
+            "held-memory-ids:{}",
+            resource["projectId"].as_str().ok_or("Missing project")?
+        );
+        let project = resource["projectId"].as_str().ok_or("Missing project")?;
+        let id = resource["resourceId"].as_str().ok_or("Missing resource")?;
+        let ids = db::get(db, &key)?;
+        // A local derivative can repeat the held fact before the next server pull.
+        let withheld = db::rows(
+            db,
+            "WITH RECURSIVE held(id) AS (
+            SELECT ?1 UNION SELECT value FROM json_each(?2) WHERE type='text'
+            UNION SELECT r.id FROM resources r, json_each(r.value,'$.contextSources') ref
+            JOIN held h ON ref.value=h.id WHERE r.project=?3
+        ) SELECT json_quote(id) FROM held ORDER BY id",
+            &[&id, &ids.to_string(), &project],
+        )?;
+        db::set(db, &key, &json!(withheld))?;
+    }
+    Ok(())
 }
 
 fn same_request(queued: &Value, request: &Value) -> bool {
@@ -128,6 +191,9 @@ pub(crate) fn terminal_status<'a>(queued: &Value, requests: &'a Value) -> Option
         .as_array()?
         .iter()
         .find(|request| same_request(queued, request))?;
+    if request["retained"] == true && request["status"] == "rejected" {
+        return Some("held");
+    }
     match request["status"].as_str()? {
         status @ ("approved" | "rejected") => Some(status),
         _ => None,
@@ -157,7 +223,7 @@ pub(crate) async fn refresh_waiting(
     owner: &str,
     project: &Value,
     queue: &mut [Value],
-) -> db::Result<()> {
+) -> db::Result<Option<MemoryPush>> {
     let id = project["id"].as_str().ok_or("Missing project")?;
     let pending = queue
         .iter()
@@ -201,7 +267,32 @@ pub(crate) async fn refresh_waiting(
         }
         tx.commit().map_err(|e| e.to_string())?;
     }
+    // A definitive size refusal is retryable once the service can retain the frozen edit.
+    let mut mode = None;
+    if queue
+        .iter()
+        .any(|row| held(row) && matches!(row["error"].as_str(), Some(CONTEXT_LIMIT | LOCAL_REVIEW)))
+    {
+        let config = db::get(db, "config")?;
+        if let Some(origin) = config["apiUrl"].as_str() {
+            mode = supported(owner, origin).await.ok();
+        }
+    }
     for row in queue.iter_mut().filter(|row| held(row)) {
+        if mode == Some(MemoryPush::QuietHold)
+            && matches!(row["error"].as_str(), Some(CONTEXT_LIMIT | LOCAL_REVIEW))
+        {
+            let changed = db
+                .execute(
+                    "UPDATE outbox SET error=NULL WHERE id=? AND project=? AND error=?",
+                    params![row["id"].as_str(), id, row["error"].as_str()],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 1 {
+                row["error"] = Value::Null;
+                continue;
+            }
+        }
         if row["error"] == CONTEXT_LIMIT {
             // A previous desktop already received the definitive refusal.
             db.execute(
@@ -216,7 +307,7 @@ pub(crate) async fn refresh_waiting(
         }
         row["waitForMemoryReview"] = json!(row["memoryDecisionStatus"].is_null());
     }
-    Ok(())
+    Ok(mode)
 }
 
 /// Recover the original receipt only. Re-uploading blobs or falling back to a new
@@ -227,14 +318,15 @@ pub(crate) async fn replay(
     origin: &str,
     queued: &Value,
 ) -> db::Result<Value> {
+    let mode = supported(owner, origin).await?;
     if queued["path"] == selective_sharing::QUEUE_PATH {
-        return selective_sharing::replay_owner_decision(db, owner, queued).await;
+        return selective_sharing::replay_owner_decision(db, owner, queued, mode).await;
     }
-    if !supports(owner, origin).await? {
+    if mode == MemoryPush::Legacy {
         return Err("Update the Orka service to recover the original owner decision.".into());
     }
     let change = context_sharing::wire_change(queued)?;
-    push(owner, origin, &change, true).await
+    push(owner, origin, &change, mode).await
 }
 
 /// Preserve the submitted manifests independently of subsequent source-file edits. A

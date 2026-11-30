@@ -101,6 +101,28 @@ test("03 all clear", async ({ page }) => {
     "No sections. One line and an illustration.",
   );
 });
+test("a retained memory leaves the owner's inbox clear", async ({ page }) => {
+  const title = "Signed storage quota";
+  await start(page, {
+    requests: [
+      req("m1", title, {
+        decisionKind: "memory_conflict",
+        status: "rejected",
+        retained: true,
+        canReview: false,
+        unread: false,
+      }),
+    ],
+  });
+  await toReviews(page);
+  await expect(reviews(page).getByText("Nothing to review")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Reviews", exact: true }),
+  ).toBeVisible();
+  await reviews(page).getByRole("button", { name: "History" }).click();
+  await expect(reviews(page).getByText(title)).toHaveCount(0);
+});
+
 test("05 twelve to decide", async ({ page }) => {
   await start(page, { ...owner, requests: twelve });
   await toReviews(page);

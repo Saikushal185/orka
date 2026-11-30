@@ -61,11 +61,14 @@ non-executable Markdown file. Concurrent edits can queue when they only append
 distinct HTTPS link definitions to the same standalone References table. For a
 single Markdown conversion specification, the desktop can also combine edits to
 separate recognized fields such as input encoding and output format. It checks
-the whole document before using that rule. Other prose changes stay private for
-review. The desktop rechecks both mirrors and the shared revision, then freezes the request
-and waits for the exact accepted package before installing it. Other clean
-merges become private drafts for review. Skill and plan conflicts remain visible
-in Sync while other items continue at the normal cadence.
+the whole document, including any explicit validation format, before using that
+rule. The desktop rechecks both mirrors and the shared revision, then freezes the request
+and waits for the exact accepted package before installing it. Other concurrent
+skill edits that cannot be verified are retained privately when automatic skill
+sharing and publishing are enabled and an installed base is available. Orka
+records both local manifests, the accepted and base manifests, and any clean
+candidate. The current files stay in place. Sync revisits the decision when
+the inputs change, without adding a review request.
 
 ## Project lifecycle
 

@@ -41,9 +41,16 @@ pub fn snapshot() -> Result<Value> {
         } else {
             "value"
         };
+        // Private skill alternatives can contain several complete manifests.
+        // Fetch these by draft ID when inspected, outside the UI polling path.
+        let visible_rows = if table == "drafts" {
+            " AND json_extract(value,'$.status') IS NOT 'retained'"
+        } else {
+            ""
+        };
         db::rows(
             &db,
-            &format!("SELECT {value} FROM {table} WHERE project IN ({visible}) ORDER BY {order}"),
+            &format!("SELECT {value} FROM {table} WHERE project IN ({visible}){visible_rows} ORDER BY {order}"),
             &[],
         )
     };

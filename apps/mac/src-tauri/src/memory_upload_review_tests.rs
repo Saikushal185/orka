@@ -160,10 +160,17 @@ async fn verify_memory_sync() {
     lost_review["status"] = json!("pending");
     calls.push((
         "POST /v2/governance/action",
-        list,
+        list.clone(),
         200,
         json!([lost_review]),
     ));
+    calls.push(("GET /v2/projects/capabilities", Value::Null, 200, json!({})));
+    calls.extend([
+        ("POST /v2/governance/action", list, 200, json!([lost_review])),
+        ("GET /v2/projects/capabilities", Value::Null, 200, json!({"memoryHold":1})),
+        ("POST /v2/sync/push?memoryDecision=2", old.clone(), 200,
+          json!({"event":{"resource":accepted,"conflicts":[]},"memoryDecision":{"requestId":"old-size","status":"held","withholdContext":true}})),
+    ]);
     let server = tokio::spawn(serve(listener, calls));
     let drain = |mut db: rusqlite::Connection, p: Value, owner: String| async move {
         assert!(SyncPass::new(&mut db, &owner, None)
@@ -237,8 +244,7 @@ async fn verify_memory_sync() {
         crate::memory_upload::unsettled(&db, "project", &lost["resource"]).unwrap()[0]["status"],
         "checked"
     );
-    drain(db, project, owner).await;
-    server.await.unwrap();
+    drain(db, project.clone(), owner.clone()).await;
     assert_eq!(
         crate::memory_upload::unsettled(&db::open().unwrap(), "project", &lost["resource"])
             .unwrap()[0]["status"],
@@ -253,6 +259,15 @@ async fn verify_memory_sync() {
             .unwrap(),
         LOCAL_REVIEW
     );
+    drain(db::open().unwrap(), project, owner).await;
+    server.await.unwrap();
+    assert!(db::rows(
+        &db::open().unwrap(),
+        "SELECT value FROM outbox WHERE id='old-size'",
+        &[]
+    )
+    .unwrap()
+    .is_empty());
 }
 
 #[test]

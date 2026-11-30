@@ -1528,6 +1528,7 @@ for (const [review, title, pill, kind, view] of [
 
 for (const [outcome, title, kind, reason] of [
   ["published", "Shared with team", "success"],
+  ["held", "Memory edit saved separately", "info"],
   ["conflict", "Someone changed it first", "warning"],
   ["queued", "Queued to share", "queued"],
   ["queued", "Queued until project restore", "warning", "project_inactive"],
