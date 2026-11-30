@@ -1215,3 +1215,46 @@ fn late_definitive_rejection_releases_the_current_memory_after_refresh() {
         b"Waiting successor\n"
     );
 }
+
+#[test]
+fn late_owner_approval_holds_the_replaced_request_after_content_id_reuse() {
+    let f = fixture("owner");
+    let project = f.project["id"].as_str().unwrap();
+    let path = native_memory(&f, "A\n");
+    indexer::scan(&f.db, &f.project).unwrap();
+    let first = queued(&f);
+    assert!(crate::memory_upload::begin_dispatch(&f.db, &first).unwrap());
+    fs::write(&path, "B\n").unwrap();
+    indexer::scan(&f.db, &f.project).unwrap();
+    fs::write(&path, "A\n").unwrap();
+    indexer::scan(&f.db, &f.project).unwrap();
+    let draft_id = &first["value"]["contextDraft"];
+    let before = saved_draft(&f.db, draft_id);
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(before["status"], "local");
+    assert_ne!(before["requestId"], first["id"]);
+    assert_eq!(before["retiredMemoryUploads"][id]["status"], "unknown");
+    let request = json!({"id":id,"projectId":project,"resourceId":first["value"]["resource"]["resourceId"],"decisionKind":"memory_conflict","status":"pending"});
+    crate::memory_upload_review::record_pending(
+        &f.db,
+        &first,
+        &json!({"status":"approval_required","request":request}),
+    )
+    .unwrap();
+    // A later pull can omit this review, for example while permissions change.
+    governance::reconcile_request_page(&f.db, project, &json!([]), true).unwrap();
+    let after = saved_draft(&f.db, draft_id);
+    assert_eq!(after["retiredMemoryUploads"][id]["status"], "pending");
+    assert_eq!(after["retiredMemoryUploads"][id]["change"], first["value"]);
+    assert_eq!(after["status"], "local");
+    assert_eq!(after["resource"], before["resource"]);
+    assert_eq!(after["requestId"], before["requestId"]);
+    assert!(crate::memory_upload::allow_reviewed(
+        &f.db,
+        project,
+        &after,
+        &json!({"reviewedRevision":0,"reviewedFiles":after["resource"]["files"]})
+    )
+    .is_err());
+    assert!(f.outbox().is_empty());
+}
