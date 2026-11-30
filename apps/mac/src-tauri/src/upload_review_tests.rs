@@ -371,6 +371,9 @@ fn upgraded_memory_retry_retains_original_id_route_and_snapshot() {
         rt.block_on(upload_review::retry(&f.db, &input)).unwrap(),
         queued
     );
+    // Governed migration and user-initiated retry must respect the reviewed original route.
+    crate::governance::localize_outbox(&f.db, &f.project).unwrap();
+    crate::governance::block_legacy_retry(&f.db, &f.project).unwrap();
     assert_eq!(f.outbox(), vec![frozen]);
     assert!(f
         .db

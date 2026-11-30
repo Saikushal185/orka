@@ -2867,6 +2867,7 @@ impl<'a> SyncPass<'a> {
                     .await;
                 }
                 if q["path"] == "/v2/sync/push" && memory_decisions == Some(true) {
+                    crate::memory_upload_review::preserve_direct(db, &q)?;
                     return crate::memory_upload_review::push(owner, &origin, &input, true)
                         .await
                         .map(Some);

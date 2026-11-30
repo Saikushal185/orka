@@ -403,6 +403,7 @@ pub(crate) fn finish_memory_review(db: &Connection, input: &Value, keep: bool) -
         if source_identity(&p, resource)? != preview["source"] {
             return Err(CHANGED.into());
         }
+        crate::memory_upload_review::preserve_direct(&tx, &row)?;
         tx.execute(
             "UPDATE outbox SET error=NULL WHERE project=? AND id=?",
             params![project, id],

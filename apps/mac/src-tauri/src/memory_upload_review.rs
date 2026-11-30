@@ -24,6 +24,16 @@ pub(crate) fn held(queued: &Value) -> bool {
     )
 }
 
+/// Governance migrations must not replace a direct request after the user has
+/// retried its frozen snapshot, or after its first opted-in dispatch might have committed.
+pub(crate) fn preserve_direct(db: &Connection, row: &Value) -> db::Result<()> {
+    if row["path"] == "/v2/sync/push" && learned("/v2/sync/push", &row["value"]["resource"]) {
+        let id = row["id"].as_str().ok_or("Missing memory request")?;
+        db::set(db, &format!("reviewed-memory-push:{id}"), &json!(true))?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn supports(owner: &str, origin: &str) -> db::Result<bool> {
     match sync::api_at(owner, origin, "GET", "/v2/projects/capabilities", None).await {
         Ok(capabilities) => Ok(capabilities["memoryDecisionPush"] == 1),
@@ -131,7 +141,7 @@ pub(crate) async fn refresh_waiting(
     let pending = queue
         .iter()
         .any(|row| held(row) && row["error"] == selective_sharing::OWNER_DECISION_PENDING);
-    let archived = db::rows(db, "SELECT value FROM drafts WHERE project=? AND EXISTS (SELECT 1 FROM json_each(drafts.value,'$.retiredMemoryUploads') h WHERE json_extract(h.value,'$.status') IN ('unknown','checked','pending'))",&[&id])?;
+    let archived = db::rows(db, "SELECT value FROM drafts WHERE project=? AND EXISTS (SELECT 1 FROM json_each(drafts.value,'$.retiredMemoryUploads') h WHERE json_extract(h.value,'$.status') IN ('unknown','pending'))",&[&id])?;
     let requests = if !pending && archived.is_empty() {
         Value::Null
     } else if project["governed"] == true {
