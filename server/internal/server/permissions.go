@@ -67,7 +67,50 @@ func (s *Store) member(q *Queries, user, project string) {
 func (s *Store) checkDevice(q *Queries, user, id string) {
 	q.Require(q.One("select 1 from orka.devices where id=$1 and owner=$2", id, user) != nil, 403, "Register this device first")
 }
+
+// A pull has one reader and holds the project row FOR SHARE. Its permission
+// inputs remain stable until the pull transaction ends. No write path uses this cache.
+type pullPermissions struct {
+	user, project                         string
+	policy                                Object
+	resources, resourceRules, memberRules map[string]Object
+	decisions                             map[accessInput]Object
+}
+
+// Historical events and proposed resources can have the same ID as a current
+// resource. These are the caller-supplied fields used by the access rules;
+// ownership and context sources from the current row are read separately.
+type accessInput struct {
+	id, class string
+	owned     bool
+}
+
+func (q *Queries) permissionsFor(user, project string) *pullPermissions {
+	if cache := q.pullPermissions; cache != nil && cache.user == user && cache.project == project {
+		return cache
+	}
+	return nil
+}
+
+func (q *Queries) permissionRow(rows map[string]Object, key, sql string, args ...any) Object {
+	if q.err != nil {
+		return nil
+	}
+	if row, ok := rows[key]; ok {
+		return row
+	}
+	row := q.One(sql, args...)
+	if rows != nil && q.err == nil {
+		rows[key] = row // A missing resource or rule is also stable for this pull.
+	}
+	return row
+}
+
 func (s *Store) projectAccess(q *Queries, project, user string) Object {
+	cache := q.permissionsFor(user, project)
+	if cache != nil && cache.policy != nil && q.err == nil {
+		return cache.policy
+	}
 	row := q.One("select p.governed,p.policy,p.policy_revision,p.role_policies,m.role,p.archived_at,p.deleted_at from orka.projects p join orka.members m on m.project_id=p.id where p.id=$1 and m.user_id=$2", project, user)
 	if d := denialOf(row); d != "" {
 		d.refuse(q)
@@ -77,10 +120,18 @@ func (s *Store) projectAccess(q *Queries, project, user string) Object {
 	if policy == nil {
 		policy = defaultProjectRules()
 	}
-	return Object{"governed": flag(row["governed"]), "policyRevision": number(row["policy_revision"]), "policy": policy, "owner": text(row["role"]) == "owner", "role": row["role"], "rolePolicies": row["role_policies"]}
+	access := Object{"governed": flag(row["governed"]), "policyRevision": number(row["policy_revision"]), "policy": policy, "owner": text(row["role"]) == "owner", "role": row["role"], "rolePolicies": row["role_policies"]}
+	if cache != nil {
+		cache.policy = access
+	}
+	return access
 }
 func (s *Store) resource(q *Queries, project, id string) Object {
-	return object(q.One("select payload from orka.resources where project_id=$1 and id=$2", project, id)["payload"])
+	var rows map[string]Object
+	if cache := q.pullPermissions; cache != nil && cache.project == project {
+		rows = cache.resources
+	}
+	return object(q.permissionRow(rows, id, "select payload from orka.resources where project_id=$1 and id=$2", project, id)["payload"])
 }
 func (s *Store) access(q *Queries, user, project string, resource Object) Object {
 	return s.accessTrail(q, user, project, resource, map[string]bool{})
@@ -94,6 +145,20 @@ func (s *Store) accessTrail(q *Queries, user, project string, r Object, trail ma
 		return Object{"mode": "publish", "canShare": p["owner"], "create": "publish", "governed": p["governed"], "policyRevision": p["policyRevision"]}
 	}
 	category, id := policyClass(r), text(r["resourceId"])
+	if trail[id] {
+		// Only the recursive caller sees this provisional result. A cycle makes
+		// the enclosing dependencies hidden, never a reusable partial grant.
+		return Object{"mode": "hidden"}
+	}
+	cache := q.permissionsFor(user, project)
+	input := accessInput{id: id, class: category, owned: text(r["owner"]) == user}
+	var resourceRules, memberRules map[string]Object
+	if cache != nil {
+		if decision, ok := cache.decisions[input]; ok {
+			return decision
+		}
+		resourceRules, memberRules = cache.resourceRules, cache.memberRules
+	}
 	current := s.resource(q, project, id)
 	mode, create := "hidden", "hidden"
 	if policies := object(p["rolePolicies"]); policies != nil && category != "env" {
@@ -119,16 +184,16 @@ func (s *Store) accessTrail(q *Queries, user, project string, r Object, trail ma
 		if level == "write" || level == "add" {
 			create = "publish"
 		}
-		restriction := object(q.One("select rule from orka.resource_access where project_id=$1 and resource_id=$2 and user_id=$3", project, id, user)["rule"])
+		restriction := object(q.permissionRow(resourceRules, id, "select rule from orka.resource_access where project_id=$1 and resource_id=$2 and user_id=$3", project, id, user)["rule"])
 		if restriction != nil && accessRanks[text(restriction["mode"])] < accessRanks[mode] {
 			mode = text(restriction["mode"])
 		}
 	} else {
-		rule := object(q.One("select rule from orka.member_policy where project_id=$1 and user_id=$2 and class=$3", project, user, category)["rule"])
+		rule := object(q.permissionRow(memberRules, category, "select rule from orka.member_policy where project_id=$1 and user_id=$2 and class=$3", project, user, category)["rule"])
 		if rule == nil {
 			rule = object(field(p["policy"], category))
 		}
-		specific := object(q.One("select rule from orka.resource_access where project_id=$1 and resource_id=$2 and user_id=$3", project, id, user)["rule"])
+		specific := object(q.permissionRow(resourceRules, id, "select rule from orka.resource_access where project_id=$1 and resource_id=$2 and user_id=$3", project, id, user)["rule"])
 		selected := rule
 		if specific != nil {
 			selected = specific
@@ -138,23 +203,20 @@ func (s *Store) accessTrail(q *Queries, user, project string, r Object, trail ma
 			mode = "publish"
 		}
 	}
-	if trail[id] {
-		mode = "hidden"
-	} else {
-		next := map[string]bool{}
-		for k, v := range trail {
-			next[k] = v
-		}
-		next[id] = true
-		for _, sourceID := range stringsOf(current["contextSources"]) {
-			source := s.resource(q, project, sourceID)
-			if source == nil || text(s.accessTrail(q, user, project, source, next)["mode"]) == "hidden" {
-				mode = "hidden"
-				break
-			}
+	trail[id] = true
+	for _, sourceID := range stringsOf(current["contextSources"]) {
+		source := s.resource(q, project, sourceID)
+		if source == nil || text(s.accessTrail(q, user, project, source, trail)["mode"]) == "hidden" {
+			mode = "hidden"
+			break
 		}
 	}
-	return Object{"mode": mode, "canShare": false, "create": create, "governed": true, "policyRevision": p["policyRevision"]}
+	delete(trail, id)
+	access := Object{"mode": mode, "canShare": false, "create": create, "governed": true, "policyRevision": p["policyRevision"]}
+	if cache != nil && q.err == nil {
+		cache.decisions[input] = access
+	}
+	return access
 }
 func (s *Store) requireAccess(q *Queries, user, project string, r Object, mode string, create bool) Object {
 	a := s.access(q, user, project, r)
@@ -209,6 +271,9 @@ func (s *Store) canReview(q *Queries, user, project string, r Object) bool {
 	return text(a["mode"]) == "publish" && (current != nil || text(a["create"]) == "publish") && (text(r["kind"]) != "session" || current == nil || text(current["owner"]) == user)
 }
 func (s *Store) requestReadable(q *Queries, user, project string, request, resource Object) bool {
+	if request["decisionKind"] == memoryConflict && user != text(request["author"]) && !flag(s.projectAccess(q, project, user)["owner"]) {
+		return false
+	}
 	if user != text(request["author"]) && !s.canReview(q, user, project, resource) {
 		return false
 	}
@@ -234,7 +299,7 @@ func (s *Store) blobReadable(q *Queries, user, project, hash string) bool {
 			return true
 		}
 	}
-	proposals := q.Rows("select payload,content from orka.review_requests where project_id=$1 and (content->'resource'->>'kind'<>'session' or payload->>'status'='pending') and content->'resource'->'files' @> $2::jsonb", project, pattern)
+	proposals := q.Rows("select payload,content from orka.review_requests where project_id=$1 and (content->'resource'->>'kind'<>'session' or payload->>'status'='pending') and (content->'resource'->'files' @> $2::jsonb or content->'keepResource'->'files' @> $2::jsonb)", project, pattern)
 	for _, row := range proposals {
 		if s.requestReadable(q, user, project, object(row["payload"]), object(field(row["content"], "resource"))) {
 			return true

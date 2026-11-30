@@ -19,9 +19,10 @@ type queryer interface {
 // Queries retains the first failure, skips later SQL, and prevents a failed unit
 // of work from committing. Domain functions share it across permission checks.
 type Queries struct {
-	ctx context.Context
-	db  queryer
-	err error
+	ctx             context.Context
+	db              queryer
+	err             error
+	pullPermissions *pullPermissions
 }
 
 func (q *Queries) Err() error { return q.err }

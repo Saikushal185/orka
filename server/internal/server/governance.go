@@ -23,6 +23,9 @@ func envTarget(r Object) Object {
 }
 func (s *Store) reviewer(q *Queries, user string, request, content Object) bool {
 	project := text(request["projectId"])
+	if request["decisionKind"] == memoryConflict {
+		return flag(s.projectAccess(q, project, user)["owner"]) && s.canReview(q, user, project, object(content["resource"]))
+	}
 	if text(request["type"]) == "change" {
 		return s.canReview(q, user, project, object(content["resource"]))
 	}
@@ -34,7 +37,7 @@ func (s *Store) reviewer(q *Queries, user string, request, content Object) bool 
 func (s *Store) requestRows(q *Queries, user, project string) []any {
 	result := []any{}
 	policy := s.projectAccess(q, project, user)
-	for _, row := range q.Rows("select payload,content from orka.review_requests where project_id=$1 order by payload->>'createdAt' desc", project) {
+	for _, row := range q.Rows("select payload,content from orka.review_requests where project_id=$1 and ($2 or payload->>'decisionKind'=$3) order by payload->>'createdAt' desc", project, policy["governed"], memoryConflict) {
 		request := object(row["payload"])
 		canReview := s.reviewer(q, user, request, object(row["content"]))
 		if user != text(request["author"]) && !canReview {
@@ -196,6 +199,13 @@ func (s *Store) governance(q *Queries, user, action string, input Object) any {
 		s.appendLog(q, project, Object{"action": "permissions.enabled", "actor": user}, true, nil)
 		return Object{"governed": true, "policyRevision": number(p["policyRevision"]) + 1}
 	}
+	if action == "requests" {
+		q.Parse(input, scopeShape(nil))
+		return s.requestRows(q, user, project)
+	}
+	if includes([]string{"request", "read-notification", "decide"}, action) {
+		return s.reviewAction(q, user, project, p, action, input)
+	}
 	if !q.Require(flag(p["governed"]), 409, "Activate resource permissions first") {
 		return nil
 	}
@@ -260,11 +270,6 @@ func (s *Store) governance(q *Queries, user, action string, input Object) any {
 		return s.submitReview(q, user, project, p, input)
 	case "request-access":
 		return s.requestAccess(q, user, project, p, input)
-	case "requests":
-		q.Parse(input, scopeShape(nil))
-		return s.requestRows(q, user, project)
-	case "request", "read-notification", "decide":
-		return s.reviewAction(q, user, project, p, action, input)
 	case "remove-member":
 		v := q.Parse(input, versionedShape(map[string]Field{"userId": uuidField()}))
 		if !q.Require(flag(p["owner"]) || p["rolePolicies"] != nil && text(p["role"]) == "admin", 403, "Only the Owner or an Admin can remove Members") || !current(v["expectedPolicyRevision"]) {
@@ -326,9 +331,15 @@ func (s *Store) submitReview(q *Queries, user, project string, p, input Object) 
 		}
 		s.requireAccess(q, user, project, target, "suggest", existing == nil)
 		q.Require(s.requestReadable(q, user, project, object(prior["payload"]), object(field(prior["content"], "resource"))), 403, "Request access denied")
-		return prior["payload"]
+		priorRequest := object(prior["payload"])
+		if priorRequest["decisionKind"] != memoryConflict || !includes([]string{"pending", "stale"}, text(priorRequest["status"])) || memoryDecisionCurrent(priorRequest, p, existing) {
+			return priorRequest
+		}
 	}
 	preview := s.change(q, user, change, ChangeOptions{Preview: true})
+	if preview["status"] == "approval_required" {
+		return preview["request"]
+	}
 	if !q.Require(!flag(preview["conflict"]), 409, "Resolve the session conflict before suggesting changes") {
 		return nil
 	}
@@ -377,13 +388,16 @@ func (s *Store) requestAccess(q *Queries, user, project string, p, input Object)
 }
 
 func (s *Store) reviewAction(q *Queries, user, project string, p Object, action string, input Object) any {
-	v := q.Parse(input, scopeShape(map[string]Field{"id": uuidField(), "decision": optional(enumField("approve", "reject")), "previewHash": optional(strField(0, 0)), "expectedPolicyRevision": optional(intField(0))}))
+	v := q.Parse(input, scopeShape(map[string]Field{"id": uuidField(), "decision": optional(enumField("approve", "reject")), "memoryChoice": optional(enumField("keep_current", "accept_incoming")), "previewHash": optional(strField(0, 0)), "expectedPolicyRevision": optional(intField(0))}))
 	row := q.One("select * from orka.review_requests where project_id=$1 and id=$2 for update", project, v["id"])
 	if !q.Require(row != nil, 404, "Request unavailable") {
 		return nil
 	}
 	request := object(row["payload"])
 	content := object(row["content"])
+	if !q.Require(flag(p["governed"]) || request["decisionKind"] == memoryConflict, 409, "Activate resource permissions first") {
+		return nil
+	}
 	canReview := s.reviewer(q, user, request, content)
 	if !q.Require(user == text(request["author"]) || canReview, 403, "Request access denied") {
 		return nil
@@ -402,8 +416,22 @@ func (s *Store) reviewAction(q *Queries, user, project string, p Object, action 
 		return nil
 	}
 	if action == "request" {
+		if canReview && request["decisionKind"] == memoryConflict {
+			request, content = s.refreshMemoryDecision(q, project, request, content, p)
+			if q.err != nil {
+				return nil
+			}
+		}
 		audience := []any{}
 		result := Object{"request": merge(request, Object{"canReview": canReview}), "content": content, "audience": audience}
+		if request["decisionKind"] == memoryConflict {
+			detail := clone(content)
+			detail["memoryDecision"] = Object{"currentText": s.memoryDecisionText(q, project, object(content["keepResource"])), "proposedText": s.memoryDecisionText(q, project, object(content["resource"]))}
+			result["content"] = detail
+			if request["status"] == "pending" && !memoryDecisionCurrent(request, p, s.resource(q, project, text(request["resourceId"]))) {
+				result["request"] = merge(request, Object{"status": "stale", "canReview": false})
+			}
+		}
 		if text(request["type"]) == "change" {
 			base := q.One("select payload from orka.snapshots where project_id=$1 and resource_id=$2 and revision=$3", project, request["resourceId"], request["baseRevision"])
 			if base != nil {
@@ -445,7 +473,9 @@ func (s *Store) reviewAction(q *Queries, user, project string, p Object, action 
 	if !q.Require(v["decision"] != nil && v["previewHash"] == request["previewHash"], 409, "Review the exact proposed version first") || !q.Require(v["expectedPolicyRevision"] != nil && number(v["expectedPolicyRevision"]) == number(p["policyRevision"]), 409, "Permissions changed; refresh and review again") {
 		return nil
 	}
-	if text(v["decision"]) == "approve" {
+	if request["decisionKind"] == memoryConflict {
+		s.applyMemoryDecision(q, project, request, content, p, v)
+	} else if text(v["decision"]) == "approve" {
 		if !q.Require(!(p["rolePolicies"] != nil && text(request["type"]) == "access"), 409, "This project now uses role policies. Review the person's role in Settings instead of granting an individual exception. The pending request is retained.") {
 			return nil
 		}
@@ -510,13 +540,24 @@ func (s *Store) reviewAction(q *Queries, user, project string, p Object, action 
 	if request["requestedMode"] != nil {
 		event["mode"] = request["requestedMode"]
 	}
-	s.appendLog(q, project, event, false, "decision:"+text(request["id"]))
+	decisionKey := "decision:" + text(request["id"])
+	if request["decisionKind"] == memoryConflict {
+		// A stale decision and the eventual decision on its refreshed preview share a request ID.
+		decisionKey += ":" + text(request["previewHash"])
+	}
+	s.appendLog(q, project, event, false, decisionKey)
 	q.Exec("update orka.review_requests set payload=$3 where project_id=$1 and id=$2", project, v["id"], request)
 	return request
 }
 
 func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision int64, supported bool) Object {
 	q.Exec("select id from orka.projects where id=$1 for share", project)
+	q.pullPermissions = &pullPermissions{
+		user: user, project: project, resources: make(map[string]Object),
+		resourceRules: make(map[string]Object), memberRules: make(map[string]Object),
+		decisions: make(map[accessInput]Object),
+	}
+	defer func() { q.pullPermissions = nil }()
 	p := s.projectAccess(q, project, user)
 	if !q.Require(!flag(p["governed"]) || supported, 409, "Update Orka to use this project's resource permissions") {
 		return nil
@@ -562,10 +603,7 @@ func (s *Store) pull(q *Queries, user, project string, cursor, policyRevision in
 	} else if len(scanned) > 0 {
 		next = number(scanned[len(scanned)-1]["revision"])
 	}
-	requests := []any{}
-	if flag(p["governed"]) {
-		requests = s.requestRows(q, user, project)
-	}
+	requests := s.requestRows(q, user, project)
 	return Object{"events": events, "cursor": next, "hasMore": next < maximum, "presence": presence, "reset": reset, "governed": p["governed"], "policyRevision": p["policyRevision"], "requests": requests}
 }
 

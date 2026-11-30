@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,6 +17,27 @@ import { Store } from "./bridge/store.js";
 import { Blobs, bytesHash } from "./fixtures/blobs.js";
 import { createApi } from "./bridge/main.js";
 import type { MemoryResolver } from "./fixtures/memory-fixtures.js";
+
+await test("owner decisions survive sync retries and receipt replay", () => {
+  assert.ok(process.env.DATABASE_URL);
+  execFileSync(
+    "go",
+    [
+      "test",
+      "-count=1",
+      "-run",
+      "^TestMemoryOwnerDecisionPostgres$",
+      "./internal/server",
+    ],
+    {
+      env: {
+        ...process.env,
+        ORKA_TEST_MEMORY_DECISION_DATABASE_URL: process.env.DATABASE_URL,
+      },
+      stdio: "inherit",
+    },
+  );
+});
 
 async function fixture(resolver?: MemoryResolver) {
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -230,6 +252,7 @@ await test("HTTP memory consolidation: all sources, JEV decisions, snapshots, re
     const retried = await f.api("/v2/sync/push", "POST", pending);
     assert.equal(retried.status, 200);
     assert.match(await f.text(retried.data), /Node 26/);
+    choice = "keep_both";
     const beforeAdds = calls;
     const full = await f.text(retried.data);
     const changes = await Promise.all([
@@ -245,7 +268,7 @@ await test("HTTP memory consolidation: all sources, JEV decisions, snapshots, re
     )[0];
     assert.match(await f.text(newest.data), /A note/);
     assert.match(await f.text(newest.data), /B note/);
-    assert.equal(calls, beforeAdds);
+    assert.equal(calls, beforeAdds + 1);
     const feed = await f.api(
       `/v2/sync/pull?projectId=${f.project}&cursor=${first.data.event.revision}`,
     );
@@ -267,7 +290,7 @@ await test("HTTP memory consolidation: all sources, JEV decisions, snapshots, re
     });
     assert.equal(deleted.status, 200);
     assert.equal(deleted.data.event.resource.deleted, true);
-    assert.equal(calls, beforeAdds);
+    assert.equal(calls, beforeAdds + 1);
   } finally {
     await f.close();
   }
@@ -335,6 +358,46 @@ await test(
           },
         };
         const result = await f.api("/v2/sync/push", "POST", update);
+        if (
+          result.status === 503 &&
+          result.data.code === "owner_decision_pending"
+        ) {
+          const action = (name: string, input: Record<string, unknown>) =>
+            f.api("/v2/governance/action", "POST", {
+              action: name,
+              input: { projectId: f.project, ...input },
+            });
+          const detail = await action("request", { id: update.id });
+          assert.equal(detail.status, 200, name);
+          assert.deepEqual(detail.data.content.memoryDecision, {
+            currentText,
+            proposedText: incomingText,
+          });
+          assert.equal(detail.data.request.status, "pending");
+          assert.equal(
+            detail.data.request.baseRevision,
+            first.data.event.revision,
+          );
+          // Exercise the owner's selection and dropped upload acknowledgment against real JEV.
+          const keep = expected === "keep_current";
+          const decision = await action("decide", {
+            id: update.id,
+            memoryChoice: keep ? "keep_current" : "accept_incoming",
+            decision: keep ? "reject" : "approve",
+            previewHash: detail.data.request.previewHash,
+            expectedPolicyRevision: detail.data.request.policyRevision,
+          });
+          assert.equal(decision.status, 200, name);
+          const replay = await f.api("/v2/sync/push", "POST", update);
+          assert.equal(replay.status, 200);
+          assert.equal(replay.data.memoryDecision.requestId, update.id);
+          assert.equal(
+            await f.text(replay.data),
+            keep ? currentText : incomingText,
+          );
+          console.log(`Live JEV: ${name} → owner decision`);
+          continue;
+        }
         assert.equal(
           result.status,
           200,

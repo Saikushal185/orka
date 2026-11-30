@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { diffArrays } from "diff";
 import { isEnvPath } from "./env.js";
-import { memoryMetadata } from "./governance.js";
+import { memoryMetadata, type ReviewRequest } from "./governance.js";
 export * from "./env.js";
 export * from "./governance.js";
 export * from "./sources.js";
@@ -209,9 +209,16 @@ export type MemoryResolution = {
   model: string;
   choice: MemoryChoice;
   confidence: number;
-  probabilities: Record<MemoryChoice, number>;
+  probabilities: Record<MemoryChoice, number> & { ask?: number };
 };
-export type Receipt = { event: Event; conflict: boolean };
+export type Receipt = {
+  event: Event;
+  conflict: boolean;
+  memoryDecision?: { requestId: string; status: "approved" | "rejected" };
+};
+/** Opted-in sync pushes return a receipt or HTTP 202 for a durable owner review. */
+export type MemoryDecisionPushResult =
+  Receipt | { status: "approval_required"; request: ReviewRequest };
 export const resolution = z
   .object({
     version: z.literal(VERSION),

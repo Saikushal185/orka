@@ -1,8 +1,8 @@
 {
   "repository": "https://github.com/whysosaket/orka-api",
-  "commit": "dadd2aee152ab8d274d6983d794a9bdf711151f5",
+  "commit": "9505e44ca0063102194a0e774ed248667e743f03",
   "candidate": false,
-  "sourceTreeSha256": "7f3057d507b25b901b1912816acbd926f6d7b9d5e9464f6383a17cbb9a4e6bd2",
+  "sourceTreeSha256": "b3dde07bb74aa19d5bd61f3e3c205d11ccd70147ae21f1ca7434250dcef500c4",
   "files": [
     {
       "path": ".dockerignore",
@@ -186,7 +186,7 @@
     },
     {
       "path": "docs/memory-consolidation.md",
-      "sha256": "35f5374a978fa10848c69afdac93294cf9309ede197d3e3ed7f329d39262b8b5",
+      "sha256": "3b380b8f91b82f72d9e022a9979cc48c8a7e5c8a378c52c886d21454bb76937a",
       "mode": 420
     },
     {
@@ -256,7 +256,7 @@
     },
     {
       "path": "internal/server/api.go",
-      "sha256": "02223e4f23dca4fd7b2b1b782232e2d7201fe988c127c7fd69b3c87d77be7b23",
+      "sha256": "c62f9b573cc6c5371720e662bb32f8b56158026ca31292ab8b25170bc9cbf286",
       "mode": 420
     },
     {
@@ -316,7 +316,7 @@
     },
     {
       "path": "internal/server/database.go",
-      "sha256": "a4735031f6499870807f780ebad5044cb05ce1f05425751dd2aa2934332ff2a1",
+      "sha256": "1531ed832a0e41665d5a04e948328e883eecfb7dd84aacd3020b7909b15d27cc",
       "mode": 420
     },
     {
@@ -341,7 +341,7 @@
     },
     {
       "path": "internal/server/governance.go",
-      "sha256": "8cc61946c9947cc3aa16743910348445e1fe3f03244e43956c88f67be2d9ddbb",
+      "sha256": "d103b9940f3cf27ed4cce7046358d80dd9dd533245450129851f5f211fefa954",
       "mode": 420
     },
     {
@@ -361,7 +361,7 @@
     },
     {
       "path": "internal/server/jev.go",
-      "sha256": "e7574fe8230564d33d505688f4395544c067ff76294d723ed2d1aa54e6756aae",
+      "sha256": "4ff52f9a224b0530fcbb58677cb4b57ac8b081edcaff451c7f199390679ea3a4",
       "mode": 420
     },
     {
@@ -371,7 +371,7 @@
     },
     {
       "path": "internal/server/mcp_operations.go",
-      "sha256": "70b7a4096a9c549981abf9acfd06500c13fc7bc0b26fd3767187511c446d53da",
+      "sha256": "9ed2c3b62b6e60afd070a412e4f10cfa0e5cabc0f051250d2cbc38e3199eb75f",
       "mode": 420
     },
     {
@@ -385,13 +385,28 @@
       "mode": 420
     },
     {
+      "path": "internal/server/memory_decision_test.go",
+      "sha256": "5c10619140e5a5b12ab9d766f9ceb90c0ed8d6ce2c83e67c6967604265feacb1",
+      "mode": 420
+    },
+    {
+      "path": "internal/server/memory_decision.go",
+      "sha256": "5da56b545574476a8652748b47f794f61b02ef041aa0a1e1af7f6d9e76a528db",
+      "mode": 420
+    },
+    {
+      "path": "internal/server/memory_owner_jev.go",
+      "sha256": "f24af3916715c0f156c49cbd4e48147ba5be0b9d9540556bd7d536f2d676a104",
+      "mode": 420
+    },
+    {
       "path": "internal/server/memory_test.go",
       "sha256": "82e6776654e7850e97748cd37d4c71e4071f5ca2db87100ddaaaa7c60ada6a80",
       "mode": 420
     },
     {
       "path": "internal/server/memory.go",
-      "sha256": "5ea0da8dbfed1935984a1ef3d0124756ffa6be443377f75207a86a12a845b91b",
+      "sha256": "433219fed6d3e3d56e7971e02239f37fb0efc9419f8a12761b902490c898da62",
       "mode": 420
     },
     {
@@ -416,7 +431,7 @@
     },
     {
       "path": "internal/server/permissions.go",
-      "sha256": "a8bf59170ad2d5809b5191c94886fb04ac48b69103989c7bc2461bb5fdacacaf",
+      "sha256": "d1a9d17e41d0c1f327fe8fa8cd9bef46c96d08d70240ac37c0858a06ca3042b5",
       "mode": 420
     },
     {
@@ -450,13 +465,18 @@
       "mode": 420
     },
     {
+      "path": "internal/server/pull_permissions_test.go",
+      "sha256": "236e69a7b04171a277665f0c1de25578309b318acdc4c2c19b5eb7afeb2eead5",
+      "mode": 420
+    },
+    {
       "path": "internal/server/reader.go",
       "sha256": "311d8346c46b36cff64b7a2fa8f7bf25d2c3ccd322ef8da35b33b4022c84d8a0",
       "mode": 420
     },
     {
       "path": "internal/server/role_policies.go",
-      "sha256": "5f831f05b03109c754426bbf3144035de125d54d9da475c67da17c08c2299e6b",
+      "sha256": "c691fd600e33e1276d4e7cf194c52e1c2cb2f01282cd5ef5af7e7e0c39d27d26",
       "mode": 420
     },
     {
@@ -486,7 +506,7 @@
     },
     {
       "path": "internal/server/sync.go",
-      "sha256": "2b95da6d09428c7c968ed01d71901d40b7ed48be766567680c22a9014b9e22e1",
+      "sha256": "5de13456c94e70d288fe62b5e1c329078f7155204bcfcd41d71e0d3259520da2",
       "mode": 420
     },
     {
@@ -586,12 +606,12 @@
     },
     {
       "path": "packages/protocol/src/governance.ts",
-      "sha256": "16f6e87628117785bfe5773af52705db923e0f2cc1d9e9544bc2a78378657e19",
+      "sha256": "c0cc057ee7b81581ccb052ea5ac28b7671d0b249810224ac931f9fdd26b2ec15",
       "mode": 420
     },
     {
       "path": "packages/protocol/src/index.ts",
-      "sha256": "f5c70f61fa76155ddc396a5f78a8ab2c19db9d956ec13ca4c196eddf354384a2",
+      "sha256": "e62647f2b94c5c7942996a9861a1b8c95f95e61d1279bcce68db41c83aa037ee",
       "mode": 420
     },
     {
@@ -911,7 +931,7 @@
     },
     {
       "path": "tests/governance.integration.ts",
-      "sha256": "ea73ff1f90e44295f9f35d698e422af46489893da4397f0e2873d7d5e81b549a",
+      "sha256": "3db3590cf76f826baaf0b9641b4aacb839339d6efdd05d36c75ab7fe7f71151e",
       "mode": 420
     },
     {
@@ -941,7 +961,7 @@
     },
     {
       "path": "tests/memory.integration.ts",
-      "sha256": "57d500099fca9e284d89cddf4a5471fe852049d383b46c598fc95e194f0cce9a",
+      "sha256": "78411a7c2e451f11fecc03e73bb99d02ed88c7c601f087095094ce02f6265c09",
       "mode": 420
     },
     {

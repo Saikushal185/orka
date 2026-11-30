@@ -445,6 +445,9 @@ func (r Reader) writeText(q *Queries, name string, input Object) any {
 		return r.saveOperation(q, input, name, Object{"status": "approval_required", "request": request})
 	}
 	receipt := r.Store.change(q, r.User, change, ChangeOptions{})
+	if receipt["status"] == "approval_required" {
+		return r.saveOperation(q, input, name, receipt)
+	}
 	return r.saveOperation(q, input, name, Object{"status": "published", "receipt": receipt})
 }
 func (r Reader) permissions(q *Queries, input Object) any {

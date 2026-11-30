@@ -89,6 +89,7 @@ export type ReviewRequest = {
   projectId: string;
   author: string;
   type: "change" | "access";
+  decisionKind?: "memory_conflict";
   resourceId: string;
   title: string;
   status: "pending" | "approved" | "rejected" | "stale";
