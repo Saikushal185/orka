@@ -1253,6 +1253,86 @@ fn old_inline_memory_suggestion_preserves_its_publication_id_across_a_b_a() {
 }
 
 #[test]
+fn retained_memory_suggestion_stays_held_across_acknowledgment_and_governed_pulls() {
+    let f = fixture("suggest");
+    let project = f.project["id"].as_str().unwrap();
+    let path = native_memory(&f, "Private proposed wording\n");
+    indexer::scan(&f.db, &f.project).unwrap();
+    let row = queued(&f);
+    let draft_id = &row["value"]["contextDraft"];
+    let request_id = row["id"].as_str().unwrap();
+    let original = saved_draft(&f.db, draft_id);
+    let owner = db::get(&f.db, "user").unwrap();
+    let held = json!({"id":request_id,"projectId":project,"resourceId":row["value"]["resource"]["resourceId"],
+        "type":"change","decisionKind":"memory_conflict","status":"rejected","retained":true,"author":owner});
+    for (key, wrong) in [
+        ("author", "someone else"),
+        ("resourceId", "another target"),
+        ("projectId", "another project"),
+        ("id", "another request"),
+        ("decisionKind", "another decision"),
+        ("type", "access"),
+    ] {
+        let mut mismatched = held.clone();
+        mismatched[key] = json!(wrong);
+        assert!(context_sharing::complete(&f.db, &row, &json!({"proposal":mismatched})).is_err());
+        governance::reconcile_request_page(&f.db, project, &json!([mismatched]), true).unwrap();
+        assert_eq!(saved_draft(&f.db, draft_id), original);
+    }
+    context_sharing::complete(&f.db, &row, &json!({"proposal":held})).unwrap();
+    assert_eq!(saved_draft(&f.db, draft_id)["status"], "held");
+    governance::reconcile_request_page(&f.db, project, &json!([held]), true).unwrap();
+    let local = saved_draft(&f.db, draft_id);
+    assert_eq!(local["status"], "held");
+    assert_eq!(local["submission"], original["submission"]);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "Private proposed wording\n"
+    );
+    f.db.execute("DELETE FROM outbox WHERE id=?", [request_id])
+        .unwrap();
+    assert_eq!(
+        context_sharing::queue(&f.db, &f.project, draft_id.as_str().unwrap()).unwrap()["status"],
+        "held"
+    );
+    assert!(f.outbox().is_empty());
+
+    // A delayed response can belong to a replaced upload. Settle that exact
+    // historical submission while leaving the active successor untouched.
+    let mut successor = original.clone();
+    successor["requestId"] = json!("next submission");
+    successor["retiredMemoryUploads"][request_id] =
+        json!({"status":"pending","change":row["value"]});
+    db::upsert(
+        &f.db,
+        "drafts",
+        draft_id.as_str().unwrap(),
+        project,
+        &successor,
+    )
+    .unwrap();
+    context_sharing::complete(&f.db, &row, &json!({"proposal":held})).unwrap();
+    let local = saved_draft(&f.db, draft_id);
+    assert_eq!(local["status"], successor["status"]);
+    assert_eq!(local["retiredMemoryUploads"][request_id]["status"], "held");
+    for (server, expected) in [("pending", "proposed"), ("rejected", "rejected")] {
+        let ordinary = json!({"id":request_id,"projectId":project,"resourceId":row["value"]["resource"]["resourceId"],"status":server});
+        db::upsert(
+            &f.db,
+            "drafts",
+            draft_id.as_str().unwrap(),
+            project,
+            &original,
+        )
+        .unwrap();
+        context_sharing::complete(&f.db, &row, &json!({"proposal":ordinary})).unwrap();
+        assert_eq!(saved_draft(&f.db, draft_id)["status"], expected);
+        governance::reconcile_request_page(&f.db, project, &json!([ordinary]), true).unwrap();
+        assert_eq!(saved_draft(&f.db, draft_id)["status"], expected);
+    }
+}
+
+#[test]
 fn upgrading_a_lost_inline_suggestion_holds_its_already_frozen_successor() {
     let f = fixture("suggest");
     let project = f.project["id"].as_str().unwrap();

@@ -512,7 +512,7 @@ pub(crate) fn queue_in(
     };
     if matches!(
         draft["status"].as_str(),
-        Some("proposed" | "published" | "approved" | "dismissed" | "retained")
+        Some("proposed" | "published" | "approved" | "dismissed" | "retained" | "held")
     ) {
         return Ok(json!({"status":draft["status"]}));
     }
@@ -840,19 +840,25 @@ pub fn complete(db: &Connection, queued: &Value, receipt: &Value) -> Result<()> 
         {
             return Err("Approval request differs from the queued context".into());
         }
-        if retired {
-            draft["retiredMemoryUploads"][id] =
-                json!({"change":queued["value"],"status":receipt["proposal"]["status"]});
+        let proposal = &receipt["proposal"];
+        let retained = crate::memory_upload::retained_request(
+            &queued["value"],
+            proposal,
+            db::get(db, "user")?.as_str(),
+        )?;
+        let status = if retained {
+            "held"
         } else {
-            draft["status"] = if automatic_merge {
-                match receipt["proposal"]["status"].as_str() {
-                    Some("pending") => json!("proposed"),
-                    Some("approved") => json!("published"),
-                    _ => receipt["proposal"]["status"].clone(),
-                }
-            } else {
-                json!("proposed")
-            };
+            proposal["status"].as_str().unwrap_or("pending")
+        };
+        if retired {
+            draft["retiredMemoryUploads"][id] = json!({"change":queued["value"],"status":status});
+        } else {
+            draft["status"] = json!(match status {
+                "pending" => "proposed",
+                "approved" => "published",
+                status => status,
+            });
             draft["request"] = receipt["proposal"].clone();
         }
     } else {

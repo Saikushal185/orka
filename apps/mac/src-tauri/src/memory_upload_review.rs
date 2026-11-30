@@ -97,12 +97,22 @@ pub(crate) fn apply_memory_event(
     sync::apply_event(db, event)?;
     if outcome == Some("held") && receipt["memoryDecision"]["withholdContext"] == true {
         let resource = &event["resource"];
-        let key = format!(
-            "held-memory-ids:{}",
-            resource["projectId"].as_str().ok_or("Missing project")?
-        );
         let project = resource["projectId"].as_str().ok_or("Missing project")?;
         let id = resource["resourceId"].as_str().ok_or("Missing resource")?;
+        let request = receipt["memoryDecision"]["requestId"]
+            .as_str()
+            .ok_or("Missing request")?;
+        let applied = format!("acknowledged-memory-hold:{project}:{request}");
+        // A pull can already have resolved this dispute. Retried ACKs are
+        // immutable, so neither an older event nor a duplicate may hide it again.
+        if db::get(db, &applied)? == true ||
+            db.query_row(
+                "SELECT json_extract(value, '$.revision') FROM resources WHERE project=? AND id=?",
+                params![project, id], |row| row.get::<_, i64>(0),
+            ).map_err(|err| err.to_string())? > resource["revision"].as_i64().ok_or("Missing revision")? {
+            return Ok(());
+        }
+        let key = format!("held-memory-ids:{project}");
         let ids = db::get(db, &key)?;
         // A local derivative can repeat the held fact before the next server pull.
         let withheld = db::rows(
@@ -115,6 +125,7 @@ pub(crate) fn apply_memory_event(
             &[&id, &ids.to_string(), &project],
         )?;
         db::set(db, &key, &json!(withheld))?;
+        db::set(db, &applied, &json!(true))?;
     }
     Ok(())
 }
@@ -260,7 +271,7 @@ pub(crate) async fn refresh_waiting(
                 &[&id, &draft_id],
             )?;
             if let Some(mut draft) = drafts.into_iter().next() {
-                if memory_upload::refresh(&mut draft, requests, false) {
+                if memory_upload::refresh(&mut draft, requests, false, Some(owner)) {
                     db::upsert(&tx, "drafts", draft_id, id, &draft)?;
                 }
             }

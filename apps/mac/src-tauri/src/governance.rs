@@ -682,11 +682,13 @@ pub fn reconcile_request_page(
     requests: &Value,
     pull_complete: bool,
 ) -> Result<()> {
+    let owner = db::get(db, "user")?;
     for mut draft in db::rows(db, "SELECT value FROM drafts WHERE project=?", &[&project])? {
         let mut changed = crate::memory_upload::refresh(
             &mut draft,
             requests.as_array().map(Vec::as_slice).unwrap_or_default(),
             pull_complete,
+            owner.as_str(),
         );
         if let Some(request) = requests
             .as_array()
@@ -709,13 +711,22 @@ pub fn reconcile_request_page(
             {
                 continue;
             }
-            draft["status"] = match request["status"].as_str() {
-                Some("pending") => json!("proposed"),
-                Some("approved") => json!("published"),
-                _ => request["status"].clone(),
-            };
-            draft["request"] = request.clone();
-            changed = true;
+            // A mismatched catalog record cannot close this draft. Still save
+            // any independently verified updates to its retired submissions.
+            if let Ok(retained) = crate::memory_upload::retained_request(
+                &draft["submission"],
+                request,
+                owner.as_str(),
+            ) {
+                draft["status"] = match (retained, request["status"].as_str()) {
+                    (true, _) => json!("held"),
+                    (_, Some("pending")) => json!("proposed"),
+                    (_, Some("approved")) => json!("published"),
+                    _ => request["status"].clone(),
+                };
+                draft["request"] = request.clone();
+                changed = true;
+            }
         }
         if changed {
             db::upsert(
@@ -1041,6 +1052,7 @@ pub async fn governance_command(action: String, input: Value) -> Result<Value> {
                 let (before,before_manifest)=if current["files"].is_array(){preview_files(&current["files"])?}else{(json!({}),json!([]))};
                 return Ok(json!({"draft":draft,"files":files,"manifest":manifest,"beforeManifest":before_manifest,"sourceUnavailable":crate::context_sharing::require_active_source(&p,&draft).is_err(),"related":related,"canPublish":can_publish,"baseRevision":current["revision"].as_u64().unwrap_or(0),"before":before}));
             }
+            if draft["status"] == "held" {return Ok(json!({"status":"held"}));}
             if draft["status"] == "retained" {return Err("This snapshot is retained privately".into());}
             crate::context_sharing::require_active_source(&p,&draft)?;
             crate::skill_reconciliation::verify_candidate(&db,&p,&draft)?;

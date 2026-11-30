@@ -1215,6 +1215,14 @@ fn quiet_memory_hold_is_hidden_from_agent_context_until_pull_clears_it() {
     )
     .unwrap();
     assert!(context().contains("Reports use runtime 24"));
+    crate::memory_upload_review::apply_memory_event(&f.db, &receipt, outcome).unwrap();
+    assert!(context().contains("Reports use runtime 24"));
+    let mut newer = memory.clone();
+    newer["revision"] = json!(memory["revision"].as_i64().unwrap() + 1);
+    persist(&f, &newer);
+    receipt["memoryDecision"]["requestId"] = json!("earlier-unseen-request");
+    crate::memory_upload_review::apply_memory_event(&f.db, &receipt, outcome).unwrap();
+    assert!(context().contains("Reports use runtime 24"));
 }
 
 #[test]
