@@ -1,5 +1,5 @@
 use crate::{context_sharing, db, memory_upload, selective_sharing, sync};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 
 pub(crate) const CONTEXT_LIMIT: &str = "503: Memory consolidation pending: jev_context_limit";
@@ -80,23 +80,44 @@ pub(crate) fn record_pending(db: &Connection, queued: &Value, result: &Value) ->
                 .into(),
         );
     }
-    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let updated = tx
-        .execute(
-            "UPDATE outbox SET error=? WHERE project=? AND id=? AND value=?",
-            params![
-                selective_sharing::OWNER_DECISION_PENDING,
-                queued["project"].as_str(),
-                queued["id"].as_str(),
-                queued["value"].to_string()
-            ],
+    let id = queued["id"].as_str().ok_or("Missing request")?;
+    let project = queued["project"].as_str().ok_or("Missing project")?;
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    // JSON key order and whitespace vary among desktop versions and SQLite JSON updates.
+    // Inspect the current frozen value under the writer lock before marking it acknowledged.
+    let active=db::rows(&tx,"SELECT json_object('project',project,'path',path,'change',json(value)) FROM outbox WHERE id=?", &[&id])?;
+    if let Some(active) = active.first() {
+        if active["project"] != queued["project"]
+            || active["path"] != queued["path"]
+            || active["change"] != queued["value"]
+        {
+            return Err("The owner review differs from the current queued memory.".into());
+        }
+        tx.execute(
+            "UPDATE outbox SET error=? WHERE id=?",
+            params![selective_sharing::OWNER_DECISION_PENDING, id],
         )
         .map_err(|e| e.to_string())?;
-    if updated == 0 && memory_upload::applies(queued) {
+    } else if memory_upload::applies(queued) {
         // Capture can retire the in-flight change before its committed response arrives.
-        let id = queued["id"].as_str().ok_or("Missing request")?;
-        tx.execute("UPDATE drafts SET value=json_set(value,?1,'pending') WHERE project=?2 AND id=?3 AND json_extract(value,?1) IN ('unknown','checked')",
-            params![format!("$.retiredMemoryUploads.\"{id}\".status"),queued["project"].as_str(),queued["value"]["contextDraft"].as_str()]).map_err(|e|e.to_string())?;
+        let draft_id = queued["value"]["contextDraft"]
+            .as_str()
+            .ok_or("Missing draft")?;
+        let drafts = db::rows(
+            &tx,
+            "SELECT value FROM drafts WHERE project=? AND id=?",
+            &[&project, &draft_id],
+        )?;
+        if let Some(mut draft) = drafts.into_iter().next() {
+            let entry = &mut draft["retiredMemoryUploads"][id];
+            if entry["change"] == queued["value"]
+                && matches!(entry["status"].as_str(), Some("unknown" | "checked"))
+            {
+                entry["status"] = json!("pending");
+                db::upsert(&tx, "drafts", draft_id, project, &draft)?;
+            }
+        }
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
@@ -141,7 +162,7 @@ pub(crate) async fn refresh_waiting(
     let pending = queue
         .iter()
         .any(|row| held(row) && row["error"] == selective_sharing::OWNER_DECISION_PENDING);
-    let archived = db::rows(db, "SELECT value FROM drafts WHERE project=? AND EXISTS (SELECT 1 FROM json_each(drafts.value,'$.retiredMemoryUploads') h WHERE json_extract(h.value,'$.status') IN ('unknown','pending'))",&[&id])?;
+    let archived = db::rows(db, "SELECT json_object('id',id) FROM drafts WHERE project=? AND EXISTS (SELECT 1 FROM json_each(drafts.value,'$.retiredMemoryUploads') h WHERE json_extract(h.value,'$.status') IN ('unknown','pending'))", &[&id])?;
     let requests = if !pending && archived.is_empty() {
         Value::Null
     } else if project["governed"] == true {
@@ -161,23 +182,24 @@ pub(crate) async fn refresh_waiting(
             Err(error) => return Err(error),
         }
     };
-    if let Some(requests) = requests.as_array() {
-        for snapshot in archived {
-            let id = snapshot["id"].as_str().ok_or("Missing draft")?;
-            let mut draft = snapshot.clone();
-            if memory_upload::refresh(&mut draft, requests, false) {
-                db.execute(
-                    "UPDATE drafts SET value=? WHERE id=? AND project=? AND value=?",
-                    params![
-                        draft.to_string(),
-                        id,
-                        project["id"].as_str(),
-                        snapshot.to_string()
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+    if let Some(requests) = requests.as_array().filter(|_| !archived.is_empty()) {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        for item in archived {
+            let draft_id = item["id"].as_str().ok_or("Missing draft")?;
+            // Re-read after the network call, preserving captures and edits that happened meanwhile.
+            let drafts = db::rows(
+                &tx,
+                "SELECT value FROM drafts WHERE project=? AND id=?",
+                &[&id, &draft_id],
+            )?;
+            if let Some(mut draft) = drafts.into_iter().next() {
+                if memory_upload::refresh(&mut draft, requests, false) {
+                    db::upsert(&tx, "drafts", draft_id, id, &draft)?;
+                }
             }
         }
+        tx.commit().map_err(|e| e.to_string())?;
     }
     for row in queue.iter_mut().filter(|row| held(row)) {
         if row["error"] == CONTEXT_LIMIT {

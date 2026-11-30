@@ -69,6 +69,16 @@ async fn verify_memory_sync() {
     db::upsert(&db, "projects", "project", "", &project).unwrap();
     let change = json!({"version":2,"id":"request","deviceId":db::device(&db).unwrap(),"projectId":"project","baseRevision":2,"resource":{"resourceId":"memory","kind":"memory","files":[],"source":"codex","logicalPath":"knowledge/fixture.md","title":"Fixture"}});
     indexer::queue(&db, "project", "/v2/sync/push", &change).unwrap();
+    // Older clients serialize object members in insertion order.
+    db.execute("UPDATE outbox SET value=json_set(json_remove(value,'$.baseRevision'),'$.baseRevision',2) WHERE id='request'",[]).unwrap();
+    let persisted: String = db
+        .query_row("SELECT value FROM outbox WHERE id='request'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_ne!(persisted, change.to_string());
+    assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap(), change);
+
     let mut summary = json!({"id":"request","projectId":"project","resourceId":"memory","decisionKind":"memory_conflict","status":"pending"});
     let capabilities = (
         "GET /v2/projects/capabilities",
@@ -213,4 +223,34 @@ async fn verify_memory_sync() {
             .unwrap(),
         LOCAL_REVIEW
     );
+}
+
+#[test]
+fn archived_memory_review_refresh_preserves_sqlite_appended_fields() {
+    let home = tempfile::tempdir().unwrap();
+    let db = db::open_at(home.path()).unwrap();
+    let draft = json!({"id":"draft","projectId":"p","retiredMemoryUploads":{"r":{"change":{"id":"r","projectId":"p","resource":{"resourceId":"m"}},"status":"pending"}}});
+    db::upsert(&db, "drafts", "draft", "p", &draft).unwrap();
+    db.execute(
+        "UPDATE drafts SET value=json_set(value,'$.latestCapture','private') WHERE id='draft'",
+        [],
+    )
+    .unwrap();
+    let catalog = json!({"requests":[{"id":"r","projectId":"p","resourceId":"m","decisionKind":"memory_conflict","status":"rejected"}]});
+    db::set(&db, "governance:p", &catalog).unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(crate::memory_upload_review::refresh_waiting(
+            &db,
+            "fixture",
+            &json!({"id":"p","governed":true}),
+            &mut [],
+        ))
+        .unwrap();
+    let current = db::rows(&db, "SELECT value FROM drafts WHERE id='draft'", &[])
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(current["latestCapture"], "private");
+    assert_eq!(current["retiredMemoryUploads"]["r"]["status"], "rejected");
 }
