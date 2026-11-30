@@ -194,6 +194,9 @@ fn check_automatic_skill_upload(db: &Connection, queued: &Value) -> Result<()> {
 }
 
 pub(crate) async fn upload(db: &Connection, owner: &str, queued: &Value) -> Result<()> {
+    if !crate::memory_upload::current(db, queued)? {
+        return Ok(());
+    }
     check_upload_eligibility(db, queued)?;
     crate::repair::upload(
         owner,
@@ -355,10 +358,19 @@ pub fn queue_automatic(db: &Connection, project: &Value, draft_id: &str) -> Resu
 
 pub fn queue_waiting(db: &Connection, project: &Value) -> Result<()> {
     let project_id = project["id"].as_str().ok_or("Missing project")?;
-    for mut draft in db::rows(db, "SELECT value FROM drafts WHERE project=? AND json_extract(value,'$.status')='local' AND json_extract(value,'$.automaticSharing')=1 AND json_extract(value,'$.submission') IS NULL ORDER BY rowid", &[&project_id])? {
+    for mut draft in db::rows(db, "SELECT value FROM drafts WHERE project=? AND json_extract(value,'$.status')='local' AND (json_extract(value,'$.automaticSharing')=1 OR json_extract(value,'$.memoryUploadReview')=1) AND json_extract(value,'$.submission') IS NULL ORDER BY rowid", &[&project_id])? {
         if preserve_removed_draft(db, project, &mut draft)? { continue; }
         let latest = governance::latest_draft(db,project_id,draft["resource"]["resourceId"].as_str().ok_or("Missing resource")?)?;
         if latest.as_ref().is_none_or(|latest|latest["id"]!=draft["id"]) { continue; }
+        if draft["memoryUploadReview"] == true {
+            let target = publication_resource(db,project_id,&draft["resource"])?;
+            let holds = crate::memory_upload::unsettled(db,project_id,&target)?;
+            if holds.iter().any(|row|row["status"] != "pending") {continue;}
+            draft.as_object_mut().ok_or("Invalid draft")?.remove("memoryUploadReview");
+            draft["conflictReview"]=json!(false);
+            draft["automaticSharing"]=json!(true);
+            db::upsert(db,"drafts",draft["id"].as_str().ok_or("Missing draft")?,project_id,&draft)?;
+        }
         if projects::sharing_allowed(project, draft["resource"]["kind"].as_str().unwrap_or("")) {
             queue_automatic(db, project, draft["id"].as_str().ok_or("Missing draft")?)?;
         }
@@ -501,6 +513,17 @@ pub(crate) fn queue_in(
     }
     if draft["submission"].is_null() {
         let prepared = publication_resource(db, project_id, &draft["resource"])?;
+        if crate::memory_upload::learned(&prepared) {
+            let holds = crate::memory_upload::unsettled(db, project_id, &prepared)?;
+            if !holds.is_empty() {
+                let waiting = holds.iter().all(|h| h["status"] == "pending");
+                draft["automaticSharing"] = json!(waiting);
+                draft["conflictReview"] = json!(!waiting);
+                draft["memoryUploadReview"] = json!(!waiting);
+                db::upsert(db, "drafts", draft_id, project_id, &draft)?;
+                return Ok(json!({"status":if waiting {"queued"} else {"review_required"}}));
+            }
+        }
         let pending: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE project=?1 AND json_extract(value,'$.resource.resourceId')=?2) OR EXISTS(SELECT 1 FROM drafts WHERE project=?1 AND json_extract(value,'$.status')='proposed' AND json_extract(value,'$.submission.resource.resourceId')=?2)", rusqlite::params![project_id, prepared["resourceId"].as_str()], |row| row.get(0)).map_err(|error|error.to_string())?;
         if pending {
             draft["automaticSharing"] = json!(true);
@@ -545,9 +568,19 @@ pub(crate) fn queue_in(
             )?
             .first()
             {
-                if matches!(previous["status"].as_str(), Some("published" | "approved"))
+                let acknowledged =
+                    matches!(previous["status"].as_str(), Some("published" | "approved"))
+                        && previous["submission"]["resource"]["files"] == current["files"];
+                let earlier_acknowledged = previous["retiredMemoryUploads"]
+                    .as_object()
+                    .is_some_and(|history| {
+                        history.values().any(|entry| {
+                            matches!(entry["status"].as_str(), Some("published" | "approved"))
+                                && entry["change"]["resource"]["files"] == current["files"]
+                        })
+                    });
+                if (acknowledged || earlier_acknowledged)
                     && current["updatedBy"] == db::get(db, "user")?
-                    && previous["submission"]["resource"]["files"] == current["files"]
                 {
                     base = revision;
                 }
@@ -561,6 +594,7 @@ pub(crate) fn queue_in(
         }
         draft["requestId"] = json!(uuid::Uuid::new_v4().to_string());
         draft["submission"] = json!({"version":2,"id":draft["requestId"],"projectId":project_id,"deviceId":db::device(db)?,"baseRevision":base,"resource":resource});
+        crate::memory_upload::mark_unsent(&mut draft);
     }
     draft["automaticSharing"] = json!(true);
     let mut change = draft["submission"].clone();
@@ -637,7 +671,8 @@ pub async fn share(
     origin: &str,
     queued: &Value,
     memory_decisions: bool,
-) -> Result<Value> {
+) -> Result<Option<Value>> {
+    if !crate::memory_upload::begin_dispatch(db, queued)? { return Ok(None); }
     let automatic_merge = automatic_skill_request(db, queued)?;
     if automatic_merge {
         // Sharing or source access can change while the blobs upload.
@@ -647,7 +682,7 @@ pub async fn share(
     let change = wire_change(queued)?;
     if queued["value"]["reviewRequired"] != true {
         match crate::memory_upload_review::push(owner, origin, &change, memory_decisions).await {
-            Ok(receipt) => return Ok(receipt),
+            Ok(receipt) => return Ok(Some(receipt)),
             Err(error) if error.starts_with("403:") && !automatic_merge => {
                 // Persist the route before submitting, so a lost response retries
                 // the same approval request even if permissions later change.
@@ -662,6 +697,9 @@ pub async fn share(
             Err(error) => return Err(error),
         }
     }
+    if !crate::memory_upload::current(db, queued)? {
+        return Ok(None);
+    }
     let request = crate::sync::api_as(
         owner,
         "POST",
@@ -669,7 +707,7 @@ pub async fn share(
         Some(&json!({"action":"submit","input":{"projectId":change["projectId"],"change":change}})),
     )
     .await?;
-    Ok(json!({"proposal":request}))
+    Ok(Some(json!({"proposal":request})))
 }
 
 /// A terminal owner decision acknowledges the original frozen upload, including
@@ -745,6 +783,11 @@ pub fn complete(db: &Connection, queued: &Value, receipt: &Value) -> Result<()> 
             );
         }
     }
+    let id = queued["id"].as_str().ok_or("Missing request ID")?;
+    let retired = crate::memory_upload::applies(queued)
+        && (draft["requestId"] != id
+            || !draft["retiredMemoryUploads"][id].is_null()
+            || (draft["status"] == "dismissed" && draft["dismissalReason"] == "source_replaced"));
     if receipt["proposal"].is_object() {
         if receipt["proposal"]["projectId"] != project_id
             || receipt["proposal"]["resourceId"] != queued["value"]["resource"]["resourceId"]
@@ -752,6 +795,10 @@ pub fn complete(db: &Connection, queued: &Value, receipt: &Value) -> Result<()> 
         {
             return Err("Approval request differs from the queued context".into());
         }
+        if retired {
+            draft["retiredMemoryUploads"][id] =
+                json!({"change":queued["value"],"status":receipt["proposal"]["status"]});
+        } else {
         draft["status"] = if automatic_merge {
             match receipt["proposal"]["status"].as_str() {
                 Some("pending") => json!("proposed"),
@@ -762,6 +809,7 @@ pub fn complete(db: &Connection, queued: &Value, receipt: &Value) -> Result<()> 
             json!("proposed")
         };
         draft["request"] = receipt["proposal"].clone();
+        }
     } else {
         let resource = &receipt["event"]["resource"];
         let outcome = memory_outcome(queued, receipt)?;
@@ -774,8 +822,12 @@ pub fn complete(db: &Connection, queued: &Value, receipt: &Value) -> Result<()> 
         {
             return Err("Published resource differs from the queued context".into());
         }
-        draft["status"] = json!(outcome.unwrap_or("published"));
         crate::sync::apply_event(db, &receipt["event"])?;
+        if retired {
+            draft["retiredMemoryUploads"][id] = json!({"change":queued["value"],"status":outcome.unwrap_or("published"),"revision":resource["revision"]});
+        } else {
+            draft["status"] = json!(outcome.unwrap_or("published"));
+        }
     }
     db::upsert(db, "drafts", draft_id, project_id, &draft)?;
     if !receipt["proposal"].is_object()

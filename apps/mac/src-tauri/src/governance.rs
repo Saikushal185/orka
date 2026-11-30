@@ -179,6 +179,12 @@ pub fn capture(
     resource: &Value,
     paths: &Value,
 ) -> Result<String> {
+    if crate::memory_upload::learned(resource) && db.is_autocommit() {
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let id = capture(&tx, project, resource, paths)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(id);
+    }
     let project_id = project["id"].as_str().ok_or("Missing project")?;
     let fingerprint = db::digest(
         format!(
@@ -273,6 +279,12 @@ pub(crate) fn capture_as(
         params![id, project_id, draft.to_string()],
     )
     .map_err(|e| e.to_string())?;
+    if crate::memory_upload::learned(&resource)
+        && latest.as_ref().is_some_and(|old| old["id"] != id)
+    {
+        // Capture can reuse the fingerprint of an earlier dismissed submission.
+        crate::memory_upload::reconcile(db, project_id)?;
+    }
     if matches!(resource["kind"].as_str(), Some("memory" | "skill")) {
         let refresh = latest.as_ref().is_some_and(|latest| latest["id"] != id);
         db.execute("UPDATE drafts SET value=json_remove(json_set(value,'$.status','local','$.resource',json(?),'$.baseRevision',?,'$.precedingDraft',json(?)),'$.submission','$.requestId','$.request','$.dismissalReason','$.conflictReview','$.archivedAt','$.supersededByRevision') WHERE id=? AND project=? AND ((? AND (json_extract(value,'$.status') IN ('published','approved') OR json_extract(value,'$.dismissalReason')='source_replaced')) OR (json_extract(value,'$.status')='dismissed' AND json_extract(value,'$.dismissalReason')='superseded'))",params![resource.to_string(),base,preceding.to_string(),id,project_id,refresh]).map_err(|error|error.to_string())?;
@@ -286,6 +298,10 @@ pub(crate) fn capture_as(
     }
     if resource["kind"] == "memory" {
         db.execute("UPDATE drafts SET value=json_set(value,'$.status','dismissed','$.dismissalReason','source_replaced') WHERE project=? AND id<>? AND json_extract(value,'$.status')='local' AND json_extract(value,'$.resource.resourceId')=?", params![project_id,id,resource["resourceId"].as_str()]).map_err(|e| e.to_string())?;
+    }
+    if crate::memory_upload::learned(&resource) {
+        crate::memory_upload::replace_proposed(db, project_id, &resource, &id)?;
+        crate::memory_upload::reconcile(db, project_id)?;
     }
     Ok(id)
 }
@@ -654,10 +670,29 @@ fn reset_source(db: &Connection, project_id: &str, events: &Value, p: &Value) ->
     Ok(())
 }
 pub fn reconcile_requests(db: &Connection, project: &str, requests: &Value) -> Result<()> {
+    reconcile_request_page(db, project, requests, false)
+}
+
+pub fn reconcile_request_page(
+    db: &Connection,
+    project: &str,
+    requests: &Value,
+    pull_complete: bool,
+) -> Result<()> {
     for mut draft in db::rows(db, "SELECT value FROM drafts WHERE project=?", &[&project])? {
+        let mut changed = crate::memory_upload::refresh(
+            &mut draft,
+            requests.as_array().map(Vec::as_slice).unwrap_or_default(),
+            pull_complete,
+        );
         if let Some(request) = requests
             .as_array()
             .and_then(|rows| rows.iter().find(|r| r["id"] == draft["requestId"]))
+            .filter(|r| {
+                r["id"]
+                    .as_str()
+                    .is_some_and(|id| draft["retiredMemoryUploads"][id].is_null())
+            })
         {
             if draft["automaticMergeRequestId"].is_string()
                 && draft["automaticMergeRequestId"] == request["id"]
@@ -677,6 +712,9 @@ pub fn reconcile_requests(db: &Connection, project: &str, requests: &Value) -> R
                 _ => request["status"].clone(),
             };
             draft["request"] = request.clone();
+            changed = true;
+        }
+        if changed {
             db::upsert(
                 db,
                 "drafts",
@@ -984,9 +1022,15 @@ pub async fn governance_command(action: String, input: Value) -> Result<Value> {
                     || (!draft["submission"].is_null() && revision != &draft["submission"]["baseRevision"]) {
                     return Err("Local or shared files changed; review the update again".into());
                 }
+                crate::memory_upload::allow_reviewed(&db,project_id,&draft,&input)?;
+                // The reviewed predecessor can have the same content-derived draft ID.
+                draft=db::rows(&db,"SELECT value FROM drafts WHERE id=? AND project=?",&[&id,&project_id])?.into_iter().next().ok_or("Draft unavailable")?;
                 draft["baseRevision"]=revision.clone();
                 draft["conflictReview"]=json!(false);
                 db::upsert(&db,"drafts",id,project_id,&draft)?;
+            }
+            if input["reviewedRevision"].is_null() {
+                crate::memory_upload::allow_reviewed(&db,project_id,&draft,&input)?;
             }
             if matches!(draft["resource"]["kind"].as_str(), Some("memory" | "skill")) && (input["publishIfAllowed"] == true || crate::context_sharing::publication_mode(&db, project_id, &draft["resource"])? == "publish") {
                 if input["publishIfAllowed"]==true && input["reviewedRevision"].is_null() {

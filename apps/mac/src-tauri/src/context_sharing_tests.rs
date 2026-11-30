@@ -893,3 +893,270 @@ fn queued_instruction_eligibility_uses_its_frozen_resource_instead_of_the_latest
     assert!(context_sharing::check_upload_eligibility(&f.db, &frozen).is_err());
     assert_eq!(queued(&f), frozen);
 }
+
+fn saved_draft(db: &rusqlite::Connection, id: &Value) -> Value {
+    db::rows(db, "SELECT value FROM drafts WHERE id=?", &[&id.as_str()])
+        .unwrap()
+        .remove(0)
+}
+
+#[test]
+fn replaced_learned_memory_cannot_send_its_blobs_or_publish_a_scheduled_snapshot() {
+    let f = fixture("owner");
+    let file = native_memory(&f, "First memory\n");
+    indexer::scan(&f.db, &f.project).unwrap();
+    let first = queued(&f);
+    assert!(crate::memory_upload::current(&f.db, &first).unwrap());
+    fs::write(&file, "Replacement\n").unwrap();
+    indexer::scan(&f.db, &f.project).unwrap();
+    let replacement = queued(&f);
+    assert_ne!(replacement["id"], first["id"]);
+    let old = saved_draft(&f.db, &first["value"]["contextDraft"]);
+    assert_eq!(old["status"], "dismissed");
+    assert_eq!(
+        old["retiredMemoryUploads"][first["id"].as_str().unwrap()]["change"],
+        first["value"]
+    );
+    assert_eq!(
+        db::blob_read(
+            replacement["value"]["resource"]["files"][0]["hash"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        b"Replacement\n"
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Any actual blob or push request using this deliberately wrong owner fails.
+    runtime
+        .block_on(context_sharing::upload(&f.db, "no network access", &first))
+        .unwrap();
+    assert!(runtime
+        .block_on(context_sharing::share(&f.db, "no network access", "https://example.invalid", &first, false))
+        .unwrap()
+        .is_none());
+    assert_eq!(queued(&f), replacement);
+    assert!(crate::memory_upload::begin_dispatch(&f.db, &replacement).unwrap());
+    publish(&f, &replacement, 1);
+    assert!(f.outbox().is_empty());
+}
+
+#[test]
+fn legacy_rejected_memory_is_repaired_once_and_respects_current_sharing() {
+    let f = fixture("owner");
+    let file = native_memory(&f, "Legacy frozen memory\n");
+    indexer::scan(&f.db, &f.project).unwrap();
+    let old = queued(&f);
+    let project = f.project["id"].as_str().unwrap();
+    let id = old["id"].as_str().unwrap();
+    let draft_id = old["value"]["contextDraft"].as_str().unwrap();
+    f.db.execute(
+        "UPDATE drafts SET value=json_remove(value,'$.unsentMemory') WHERE id=?",
+        [draft_id],
+    )
+    .unwrap();
+    f.db.execute(
+        "UPDATE outbox SET error='503: Memory consolidation pending: jev_context_limit' WHERE id=?",
+        [id],
+    )
+    .unwrap();
+    // Construct the persisted 0.3.26 shape: replacement exists, old request
+    // remains queued and the dismissed draft has no new lifecycle metadata.
+    let mut successor = saved_draft(&f.db, &json!(draft_id));
+    successor["id"] = json!(uuid::Uuid::new_v4().to_string());
+    successor["submission"] = Value::Null;
+    successor["requestId"] = Value::Null;
+    successor["automaticSharing"] = json!(true);
+    successor["updatedAt"] = json!("2099-01-01T00:00:00Z");
+    fs::write(file, "Successor bytes\n").unwrap();
+    successor["resource"]["files"][0]["hash"] = json!(db::blob(b"Successor bytes\n").unwrap());
+    successor["resource"]["files"][0]["size"] = json!(16);
+    db::upsert(
+        &f.db,
+        "drafts",
+        successor["id"].as_str().unwrap(),
+        project,
+        &successor,
+    )
+    .unwrap();
+    f.db.execute("UPDATE drafts SET value=json_set(value,'$.status','dismissed','$.dismissalReason','source_replaced') WHERE id=?",[draft_id]).unwrap();
+    f.db.execute(
+        "INSERT INTO outbox VALUES('unrelated','other','/v2/sync/push','{}',NULL)",
+        [],
+    )
+    .unwrap();
+    let mut paused = f.project.clone();
+    paused["sharing"]["memory"] = json!(false);
+    let reopened = db::open().unwrap();
+    for _ in 0..2 {
+        crate::memory_upload::reconcile(&reopened, project).unwrap();
+        context_sharing::queue_waiting(&reopened, &paused).unwrap();
+    }
+    assert_eq!(f.outbox(), [json!({})]);
+    let old_draft = saved_draft(&reopened, &json!(draft_id));
+    assert_eq!(
+        old_draft["retiredMemoryUploads"][id]["change"],
+        old["value"]
+    );
+    assert_eq!(old_draft["retiredMemoryUploads"][id]["status"], "retired");
+    let again = db::open().unwrap();
+    for _ in 0..2 {
+        context_sharing::queue_waiting(&again, &f.project).unwrap();
+    }
+    let next = db::rows(
+        &again,
+        "SELECT value FROM outbox WHERE project=?",
+        &[&project],
+    )
+    .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0]["id"], old["id"]);
+    assert_eq!(next[0]["resource"]["files"], successor["resource"]["files"]);
+}
+
+#[test]
+fn lost_memory_response_gates_only_its_successor_until_review_or_a_matching_approval() {
+    let f = fixture("owner");
+    let project = f.project["id"].as_str().unwrap();
+    let file = native_memory(&f, "Original\n");
+    indexer::scan(&f.db, &f.project).unwrap();
+    let old = queued(&f);
+    assert!(crate::memory_upload::begin_dispatch(&f.db, &old).unwrap());
+    fs::write(&file, "Replacement\n").unwrap();
+    fs::write(f.root.join("AGENTS.md"), "Independent instruction\n").unwrap();
+    indexer::scan(&f.db, &f.project).unwrap();
+    let queued_rows = f.outbox();
+    assert_eq!(queued_rows.len(), 1);
+    assert!(governance::protected(&queued_rows[0]["resource"]));
+    let local_id =
+        saved_draft(&f.db, &old["value"]["contextDraft"])["resource"]["resourceId"].clone();
+    let next = governance::latest_draft(&f.db, project, local_id.as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let review = json!({"reviewedFiles":next["resource"]["files"],"reviewedRevision":0});
+    assert!(crate::memory_upload::allow_reviewed(&f.db, project, &next, &review).is_err());
+    governance::reconcile_request_page(&f.db, project, &json!([]), true).unwrap();
+    assert!(crate::memory_upload::allow_reviewed(&f.db, project, &next, &json!({})).is_err());
+    let request = json!({"id":old["id"],"projectId":project,"resourceId":old["value"]["resource"]["resourceId"],"status":"pending"});
+    governance::reconcile_requests(&f.db, project, &json!([request])).unwrap();
+    assert!(crate::memory_upload::allow_reviewed(&f.db, project, &next, &review).is_err());
+    assert_eq!(
+        saved_draft(&f.db, &old["value"]["contextDraft"])["status"],
+        "dismissed"
+    );
+    let mut closed = request;
+    closed["status"] = json!("rejected");
+    governance::reconcile_requests(&f.db, project, &json!([closed])).unwrap();
+    assert!(
+        crate::memory_upload::unsettled(&f.db, project, &old["value"]["resource"])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn late_memory_receipt_settles_its_own_request_after_a_b_a_content_reuse() {
+    let f = fixture("owner");
+    let project = f.project["id"].as_str().unwrap();
+    let path = native_memory(&f, "A\n");
+    indexer::scan(&f.db, &f.project).unwrap();
+    let original = queued(&f);
+    assert!(crate::memory_upload::begin_dispatch(&f.db, &original).unwrap());
+    fs::write(&path, "B\n").unwrap();
+    indexer::scan(&f.db, &f.project).unwrap();
+    fs::write(&path, "A\n").unwrap();
+    indexer::scan(&f.db, &f.project).unwrap();
+    let draft_id = &original["value"]["contextDraft"];
+    let next = saved_draft(&f.db, draft_id);
+    assert_eq!(next["status"], "local");
+    let review = json!({"reviewedFiles":next["resource"]["files"],"reviewedRevision":0});
+    governance::reconcile_request_page(&f.db, project, &json!([]), true).unwrap();
+    crate::memory_upload::allow_reviewed(&f.db, project, &next, &review).unwrap();
+    context_sharing::queue(&f.db, &f.project, draft_id.as_str().unwrap()).unwrap();
+    let new = queued(&f);
+    assert_ne!(new["id"], original["id"]);
+    assert_eq!(new["value"]["contextDraft"], *draft_id);
+    publish(&f, &original, 1);
+    let current = saved_draft(&f.db, draft_id);
+    assert_eq!(current["requestId"], new["id"]);
+    assert_eq!(current["status"], "local");
+    assert_eq!(
+        current["retiredMemoryUploads"][original["id"].as_str().unwrap()]["status"],
+        "published"
+    );
+    assert_eq!(queued(&f), new);
+}
+
+#[test]
+fn replaced_pending_memory_approval_stays_remote_and_never_enters_self_approval() {
+    let f = fixture("owner");
+    let path = native_memory(&f, "Proposed version\n");
+    indexer::scan(&f.db, &f.project).unwrap();
+    let old = queued(&f);
+    let owner = db::get(&f.db, "user").unwrap();
+    let request = json!({"id":old["id"],"resourceId":old["value"]["resource"]["resourceId"],"projectId":f.project["id"],"status":"pending","canReview":true,"author":owner});
+    context_sharing::complete(&f.db, &old, &json!({"proposal":request})).unwrap();
+    f.db.execute("DELETE FROM outbox WHERE id=?", [old["id"].as_str()])
+        .unwrap();
+    fs::write(path, "Newer local version\n").unwrap();
+    indexer::scan(&f.db, &f.project).unwrap();
+    assert!(f.outbox().is_empty());
+    let catalog = json!({"requests":[request]});
+    assert!(context_sharing::pending_publications(
+        &f.db,
+        owner.as_str().unwrap(),
+        &f.project,
+        &catalog
+    )
+    .unwrap()
+    .is_empty());
+    let mut closed = request;
+    closed["status"] = json!("rejected");
+    governance::reconcile_requests(&f.db, f.project["id"].as_str().unwrap(), &json!([closed]))
+        .unwrap();
+    context_sharing::queue_waiting(&f.db, &f.project).unwrap();
+    let next = queued(&f);
+    assert_ne!(next["id"], old["id"]);
+    assert_eq!(
+        db::blob_read(
+            next["value"]["resource"]["files"][0]["hash"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        b"Newer local version\n"
+    );
+}
+
+#[test]
+fn late_definitive_rejection_releases_the_current_memory_after_refresh() {
+    let f = fixture("owner");
+    let path = native_memory(&f, "Original request\n");
+    indexer::scan(&f.db, &f.project).unwrap();
+    let original = queued(&f);
+    assert!(crate::memory_upload::begin_dispatch(&f.db, &original).unwrap());
+    fs::write(path, "Waiting successor\n").unwrap();
+    indexer::scan(&f.db, &f.project).unwrap();
+    assert!(f.outbox().is_empty());
+    sync::record_upload_failure(&f.db, &original, "503: Service unavailable").unwrap();
+    context_sharing::queue_waiting(&f.db, &f.project).unwrap();
+    assert!(f.outbox().is_empty());
+    sync::record_upload_failure(
+        &f.db,
+        &original,
+        "503: Memory consolidation pending: jev_context_limit",
+    )
+    .unwrap();
+    context_sharing::queue_waiting(&f.db, &f.project).unwrap();
+    let next = queued(&f);
+    assert_ne!(original["id"], next["id"]);
+    assert_eq!(
+        db::blob_read(
+            next["value"]["resource"]["files"][0]["hash"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        b"Waiting successor\n"
+    );
+}

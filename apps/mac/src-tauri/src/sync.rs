@@ -1863,7 +1863,12 @@ async fn pull(owner: &str, db: &mut rusqlite::Connection, project: &str, name: &
             .cloned()
             .unwrap_or_else(|| json!([]));
         db::set(&tx, &format!("requests:{project}"), &requests)?;
-        crate::governance::reconcile_requests(&tx, project, &requests)?;
+        crate::governance::reconcile_request_page(
+            &tx,
+            project,
+            &requests,
+            response["hasMore"] != true,
+        )?;
         for e in response["events"].as_array().ok_or("Invalid events")? {
             apply_event(&tx, e)?;
         }
@@ -2858,8 +2863,7 @@ impl<'a> SyncPass<'a> {
                         &q,
                         memory_decisions == Some(true),
                     )
-                    .await
-                    .map(Some);
+                    .await;
                 }
                 if q["path"] == "/v2/sync/push" && memory_decisions == Some(true) {
                     return crate::memory_upload_review::push(owner, &origin, &input, true)
@@ -2935,6 +2939,7 @@ impl<'a> SyncPass<'a> {
                             &input["resource"],
                         )
                     {
+                        crate::memory_upload::settle_failure(db, &q, &error)?;
                         outbox.fail(db, &q, crate::memory_upload_review::LOCAL_REVIEW)?;
                         deferred.remove(&q["id"]);
                         outbox.advance(db, &q["sequence"])?;
@@ -3638,6 +3643,7 @@ impl<'p> ProjectOutbox<'p> {
     fn open(db: &rusqlite::Connection, project: &'p str) -> Result<Self> {
         Self::migrate(db)?;
         crate::context_sharing::reconcile_skill_requests(db, project)?;
+        crate::memory_upload::reconcile(db, project)?;
         let cursor_key = format!("{}:{project}", Self::LEGACY_CURSOR);
         let cursor = db::get(db, &cursor_key)?.as_i64().unwrap_or(0);
         Ok(Self {
@@ -3719,6 +3725,7 @@ pub(crate) fn record_upload_failure(
         params![(!held).then_some(error), queued["id"].as_str()],
     )
     .map_err(|e| e.to_string())?;
+    crate::memory_upload::settle_failure(&tx, queued, error)?;
     if !held && terminal_error(error) && queued["path"] == crate::selective_sharing::QUEUE_PATH {
         tx.execute("DELETE FROM meta WHERE key LIKE 'share-preview:%' AND json_extract(value,'$.change.id')=?", [queued["id"].as_str()])
             .map_err(|e| e.to_string())?;
