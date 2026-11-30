@@ -481,15 +481,30 @@ pub fn queue_memory_suggestion(db: &Connection, project: &Value, draft_id: &str)
     Ok(row)
 }
 
-pub async fn share(db: &Connection, owner: &str, queued: &Value) -> Result<Option<Value>> {
-    if !crate::memory_upload::begin_dispatch(db, queued)? {
-        return Ok(None);
-    }
+pub(crate) fn wire_change(queued: &Value) -> Result<Value> {
     let mut change = queued["value"].clone();
     let fields = change.as_object_mut().ok_or("Missing import change")?;
     fields.remove("skillImport");
     fields.remove("contextDraft");
     fields.remove("reviewRequired");
+    Ok(change)
+}
+
+pub(crate) async fn submit_suggestion(owner: &str, change: &Value) -> Result<Value> {
+    crate::sync::api_as(
+        owner,
+        "POST",
+        "/v2/governance/action",
+        Some(&json!({"action":"submit","input":{"projectId":change["projectId"],"change":change}})),
+    )
+    .await
+}
+
+pub async fn share(db: &Connection, owner: &str, queued: &Value) -> Result<Option<Value>> {
+    if !crate::memory_upload::begin_dispatch(db, queued)? {
+        return Ok(None);
+    }
+    let change = wire_change(queued)?;
     if queued["value"]["reviewRequired"] != true {
         match crate::sync::api_as(owner, "POST", "/v2/sync/push", Some(&change)).await {
             Ok(receipt) => return Ok(Some(receipt)),
@@ -510,13 +525,7 @@ pub async fn share(db: &Connection, owner: &str, queued: &Value) -> Result<Optio
     if !crate::memory_upload::current(db, queued)? {
         return Ok(None);
     }
-    let request = crate::sync::api_as(
-        owner,
-        "POST",
-        "/v2/governance/action",
-        Some(&json!({"action":"submit","input":{"projectId":change["projectId"],"change":change}})),
-    )
-    .await?;
+    let request = submit_suggestion(owner, &change).await?;
     Ok(Some(json!({"proposal":request})))
 }
 

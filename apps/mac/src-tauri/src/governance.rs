@@ -881,22 +881,14 @@ async fn submit_memory_suggestion(
     if !crate::memory_upload::current(&db, &queued)? {
         return Err(replaced.into());
     }
-    let mut request = queued["value"].clone();
-    let fields = request.as_object_mut().ok_or("Missing memory submission")?;
-    fields.remove("contextDraft");
-    fields.remove("reviewRequired");
-    let result = match sync::upload(
-        owner.as_str().ok_or("Sign in required")?,
-        project_id,
-        &request["resource"],
-    )
-    .await
-    {
+    let request = crate::context_sharing::wire_change(&queued)?;
+    let owner = owner.as_str().ok_or("Sign in required")?;
+    let result = match crate::repair::upload(owner, project_id, &request["resource"]).await {
         Err(error) => Err(error),
         Ok(()) if !crate::memory_upload::begin_dispatch(&db, &queued)? => {
             return Err(replaced.into())
         }
-        Ok(()) => remote("submit", &json!({"projectId":project_id,"change":request})).await,
+        Ok(()) => crate::context_sharing::submit_suggestion(owner, &request).await,
     };
     let accepted = match result {
         Ok(accepted) => accepted,
