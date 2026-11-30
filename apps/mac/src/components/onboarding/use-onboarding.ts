@@ -8,6 +8,7 @@ import { useDesktopFeature } from "../desktop-usage.js";
 import {
   destinationCandidates,
   initialDraft,
+  rankedProjects,
   readableSelection,
   type AccountProfile,
   type DiscoveredProject,
@@ -27,16 +28,6 @@ export const onboardingCommand = <T>(
     ...(onConnectionConfirmed && { onConnectionConfirmed }),
   });
 
-function ranked(projects: DiscoveredProject[]) {
-  return [...projects].sort(
-    (a, b) =>
-      (b.relevance ?? 0) - (a.relevance ?? 0) ||
-      (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) ||
-      (b.pendingChanges ?? 0) - (a.pendingChanges ?? 0) ||
-      a.name.localeCompare(b.name) ||
-      a.path.localeCompare(b.path),
-  );
-}
 interface DiscoveryResult {
   projects: DiscoveredProject[];
   truncated?: boolean;
@@ -110,7 +101,7 @@ function reconcile(
     const target = folded && listed.get(folded.path);
     if (target && target.readable !== false) keep.add(target.path);
   }
-  const rows = ranked(projects);
+  const rows = rankedProjects(projects);
   return {
     projects: rows,
     selected: rows.filter((row) => keep.has(row.path)).map((row) => row.path),
