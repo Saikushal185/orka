@@ -255,6 +255,7 @@ export interface SessionMessage {
   text: string;
 }
 export interface SessionPage {
+  sessionSnapshot?: SessionSnapshotDownload;
   messages: SessionMessage[];
   total: number;
   offset: number;
