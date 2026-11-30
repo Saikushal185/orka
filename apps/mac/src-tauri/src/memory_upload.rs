@@ -109,8 +109,10 @@ pub fn reconcile(db: &Connection, project: &str) -> Result<()> {
         if draft["status"] == "local" && draft["requestId"] == id {
             continue;
         }
-        let rejected = matches!(row["error"].as_str(),Some(CONTEXT_LIMIT | LOCAL_REVIEW));
-        let state = if draft["retiredMemoryUploads"][id]["status"] == "pending" || row["error"] == crate::selective_sharing::OWNER_DECISION_PENDING {
+        let rejected = matches!(row["error"].as_str(), Some(CONTEXT_LIMIT | LOCAL_REVIEW));
+        let state = if draft["retiredMemoryUploads"][id]["status"] == "pending"
+            || row["error"] == crate::selective_sharing::OWNER_DECISION_PENDING
+        {
             "pending"
         } else if rejected || unsent(draft, id) {
             "retired"
@@ -202,9 +204,13 @@ pub fn refresh(draft: &mut Value, requests: &[Value], pulled: bool) -> bool {
                 && r["resourceId"] == entry["change"]["resource"]["resourceId"]
                 && r["projectId"] == entry["change"]["projectId"]
         }) {
-            request["status"]
-                .as_str()
-                .filter(|s| matches!(*s, "pending" | "approved" | "rejected" | "stale"))
+            if request["decisionKind"] == "memory_conflict" && request["status"] == "stale" {
+                Some("pending")
+            } else {
+                request["status"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "pending" | "approved" | "rejected" | "stale"))
+            }
         } else if pulled && entry["status"] == "unknown" {
             Some("checked")
         } else {

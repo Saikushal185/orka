@@ -2834,7 +2834,8 @@ impl<'a> SyncPass<'a> {
                     &input["resource"],
                 ) && memory_decisions.is_none()
                 {
-                    memory_decisions = Some(crate::memory_upload_review::supports(owner, &origin).await?);
+                    memory_decisions =
+                        Some(crate::memory_upload_review::supports(owner, &origin).await?);
                 }
                 if q["path"] == crate::context_sharing::QUEUE_PATH
                     || q["path"] == crate::global_skills::IMPORT_PATH
@@ -2940,7 +2941,7 @@ impl<'a> SyncPass<'a> {
                         )
                     {
                         crate::memory_upload::settle_failure(db, &q, &error)?;
-                        outbox.fail(db, &q, crate::memory_upload_review::LOCAL_REVIEW)?;
+                        record_upload_failure(db, &q, crate::memory_upload_review::LOCAL_REVIEW)?;
                         deferred.remove(&q["id"]);
                         outbox.advance(db, &q["sequence"])?;
                         continue;
@@ -4023,6 +4024,10 @@ pub fn capture_held(db: &rusqlite::Connection, project: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
+#[path = "memory_upload_review_tests.rs"]
+mod memory_upload_review_tests;
+
+#[cfg(test)]
 mod queue_tests {
     use super::*;
 
@@ -4810,7 +4815,7 @@ mod queue_tests {
             let queued = outbox.queued(&db).unwrap().remove(0);
             let error = crate::context_sharing::check_upload_eligibility(&db, &queued).unwrap_err();
             assert!(defer_upload(&queued, &error));
-            assert!(!outbox.fail(&db, &queued, &error).unwrap());
+            assert!(!record_upload_failure(&db, &queued, &error).unwrap());
             skill["access"]["mode"] = json!("publish");
             // The formerly lost response can still be fetched by retrying its
             // frozen ID even after the shared feed has already advanced.
@@ -4823,9 +4828,7 @@ mod queue_tests {
             crate::context_sharing::check_upload_eligibility(&db, &retry).unwrap();
         }
         let retry = outbox.eligible(&db, &project).unwrap().remove(0);
-        outbox
-            .fail(&db, &retry, "403: Receipt access denied")
-            .unwrap();
+        record_upload_failure(&db, &retry, "403: Receipt access denied").unwrap();
         assert!(outbox.eligible(&db, &project).unwrap().is_empty());
     }
 

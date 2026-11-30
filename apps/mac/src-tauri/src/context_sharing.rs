@@ -672,7 +672,9 @@ pub async fn share(
     queued: &Value,
     memory_decisions: bool,
 ) -> Result<Option<Value>> {
-    if !crate::memory_upload::begin_dispatch(db, queued)? { return Ok(None); }
+    if !crate::memory_upload::begin_dispatch(db, queued)? {
+        return Ok(None);
+    }
     let automatic_merge = automatic_skill_request(db, queued)?;
     if automatic_merge {
         // Sharing or source access can change while the blobs upload.
@@ -799,16 +801,16 @@ pub fn complete(db: &Connection, queued: &Value, receipt: &Value) -> Result<()> 
             draft["retiredMemoryUploads"][id] =
                 json!({"change":queued["value"],"status":receipt["proposal"]["status"]});
         } else {
-        draft["status"] = if automatic_merge {
-            match receipt["proposal"]["status"].as_str() {
-                Some("pending") => json!("proposed"),
-                Some("approved") => json!("published"),
-                _ => receipt["proposal"]["status"].clone(),
-            }
-        } else {
-            json!("proposed")
-        };
-        draft["request"] = receipt["proposal"].clone();
+            draft["status"] = if automatic_merge {
+                match receipt["proposal"]["status"].as_str() {
+                    Some("pending") => json!("proposed"),
+                    Some("approved") => json!("published"),
+                    _ => receipt["proposal"]["status"].clone(),
+                }
+            } else {
+                json!("proposed")
+            };
+            draft["request"] = receipt["proposal"].clone();
         }
     } else {
         let resource = &receipt["event"]["resource"];

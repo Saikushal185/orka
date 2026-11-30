@@ -932,7 +932,13 @@ fn replaced_learned_memory_cannot_send_its_blobs_or_publish_a_scheduled_snapshot
         .block_on(context_sharing::upload(&f.db, "no network access", &first))
         .unwrap();
     assert!(runtime
-        .block_on(context_sharing::share(&f.db, "no network access", "https://example.invalid", &first, false))
+        .block_on(context_sharing::share(
+            &f.db,
+            "no network access",
+            "https://example.invalid",
+            &first,
+            false
+        ))
         .unwrap()
         .is_none());
     assert_eq!(queued(&f), replacement);

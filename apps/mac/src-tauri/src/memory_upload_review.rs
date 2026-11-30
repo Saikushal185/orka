@@ -1,4 +1,4 @@
-use crate::{context_sharing, db, governance, selective_sharing, sync};
+use crate::{context_sharing, db, memory_upload, selective_sharing, sync};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
@@ -10,9 +10,8 @@ pub(crate) fn learned(path: &str, resource: &Value) -> bool {
     matches!(
         path,
         "/v2/sync/push" | context_sharing::QUEUE_PATH | selective_sharing::QUEUE_PATH
-    ) && resource["kind"] == "memory"
+    ) && memory_upload::learned(resource)
         && resource["deleted"] != true
-        && !governance::protected(resource)
 }
 
 pub(crate) fn held(queued: &Value) -> bool {
@@ -71,15 +70,25 @@ pub(crate) fn record_pending(db: &Connection, queued: &Value, result: &Value) ->
                 .into(),
         );
     }
-    db.execute(
-        "UPDATE outbox SET error=? WHERE project=? AND id=?",
-        params![
-            selective_sharing::OWNER_DECISION_PENDING,
-            queued["project"].as_str(),
-            queued["id"].as_str()
-        ],
-    )
-    .map_err(|e| e.to_string())?;
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let updated = tx
+        .execute(
+            "UPDATE outbox SET error=? WHERE project=? AND id=? AND value=?",
+            params![
+                selective_sharing::OWNER_DECISION_PENDING,
+                queued["project"].as_str(),
+                queued["id"].as_str(),
+                queued["value"].to_string()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated == 0 && memory_upload::applies(queued) {
+        // Capture can retire the in-flight change before its committed response arrives.
+        let id = queued["id"].as_str().ok_or("Missing request")?;
+        tx.execute("UPDATE drafts SET value=json_set(value,?1,'pending') WHERE project=?2 AND id=?3 AND json_extract(value,?1) IN ('unknown','checked')",
+            params![format!("$.retiredMemoryUploads.\"{id}\".status"),queued["project"].as_str(),queued["value"]["contextDraft"].as_str()]).map_err(|e|e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -122,17 +131,18 @@ pub(crate) async fn refresh_waiting(
     let pending = queue
         .iter()
         .any(|row| held(row) && row["error"] == selective_sharing::OWNER_DECISION_PENDING);
-    let requests = if !pending {
+    let archived = db::rows(db, "SELECT value FROM drafts WHERE project=? AND EXISTS (SELECT 1 FROM json_each(drafts.value,'$.retiredMemoryUploads') h WHERE json_extract(h.value,'$.status') IN ('unknown','checked','pending'))",&[&id])?;
+    let requests = if !pending && archived.is_empty() {
         Value::Null
     } else if project["governed"] == true {
         db::get(db, &format!("governance:{id}"))?["requests"].clone()
     } else {
-        // Ungoverned pulls omit requests. Only ask for summaries while there is an actual pending review.
-        match sync::api_as(
+        // Ungoverned pulls omit requests. Refresh only while a frozen submission needs a decision.
+        let origin = db::get(db, "config")?;
+        match selective_sharing::project_reviews(
             owner,
-            "POST",
-            "/v2/governance/action",
-            Some(&json!({"action":"requests","input":{"projectId":id}})),
+            origin["apiUrl"].as_str().ok_or("Choose a service")?,
+            &project["id"],
         )
         .await
         {
@@ -141,6 +151,24 @@ pub(crate) async fn refresh_waiting(
             Err(error) => return Err(error),
         }
     };
+    if let Some(requests) = requests.as_array() {
+        for snapshot in archived {
+            let id = snapshot["id"].as_str().ok_or("Missing draft")?;
+            let mut draft = snapshot.clone();
+            if memory_upload::refresh(&mut draft, requests, false) {
+                db.execute(
+                    "UPDATE drafts SET value=? WHERE id=? AND project=? AND value=?",
+                    params![
+                        draft.to_string(),
+                        id,
+                        project["id"].as_str(),
+                        snapshot.to_string()
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     for row in queue.iter_mut().filter(|row| held(row)) {
         if row["error"] == CONTEXT_LIMIT {
             // A previous desktop already received the definitive refusal.
@@ -168,16 +196,10 @@ pub(crate) async fn replay(
     queued: &Value,
 ) -> db::Result<Value> {
     if queued["path"] == selective_sharing::QUEUE_PATH {
-        let authorized = selective_sharing::authorized_origin(db, queued)?
-            .ok_or("Selected share authorization no longer matches this snapshot")?;
-        return sync::api_at(
-            owner,
-            &authorized,
-            "POST",
-            "/v2/sharing/selected?memoryDecision=1",
-            Some(&queued["value"]),
-        )
-        .await;
+        return selective_sharing::replay_owner_decision(db, owner, queued).await;
+    }
+    if !supports(owner, origin).await? {
+        return Err("Update the Orka service to recover the original owner decision.".into());
     }
     let change = context_sharing::wire_change(queued)?;
     push(owner, origin, &change, true).await
@@ -217,9 +239,7 @@ pub(crate) fn keep_private(db: &Connection, queued: &Value) -> db::Result<String
     if queued["path"] == selective_sharing::QUEUE_PATH {
         let key = format!("selected-share:{id}");
         let mut receipt = db::get(db, &key)?;
-        if receipt["requestId"] != queued["id"]
-            || receipt["payloadHash"] != db::digest(queued["value"].to_string().as_bytes())
-        {
+        if selective_sharing::authorized_origin(db, queued)?.is_none() {
             return Err("Selected share differs from the queued memory.".into());
         }
         receipt["status"] = json!("kept_local");

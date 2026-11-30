@@ -289,3 +289,92 @@ fn upload_review_detects_replaced_legacy_folders_without_a_stored_identity() {
         "# Newer private local edits\n"
     );
 }
+
+#[test]
+fn oversized_memory_review_preserves_frozen_bytes_and_rechecks_sharing_before_retry() {
+    let (f, mut input, _, mut frozen, path) = prepare();
+    frozen["resource"]["kind"] = json!("memory");
+    frozen["resource"]["logicalPath"] = json!("knowledge/release.md");
+    f.db.execute(
+        "UPDATE outbox SET value=?, error=? WHERE id=?",
+        rusqlite::params![
+            frozen.to_string(),
+            crate::memory_upload_review::CONTEXT_LIMIT,
+            input["uploadId"].as_str()
+        ],
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let preview = rt.block_on(upload_review::preview(&f.db, &input)).unwrap();
+    assert_eq!(preview["kind"], "memory");
+    assert_eq!(preview["files"]["content.md"], "# Frozen queued plan\n");
+    input["previewToken"] = preview["previewToken"].clone();
+    let mut paused = f.project.clone();
+    paused["sharing"] = json!({"memory":false});
+    db::upsert(
+        &f.db,
+        "projects",
+        paused["id"].as_str().unwrap(),
+        "",
+        &paused,
+    )
+    .unwrap();
+    assert!(upload_review::finish_memory_review(&f.db, &input, false)
+        .unwrap_err()
+        .contains("Sharing for memory is off"));
+    assert_eq!(f.outbox(), vec![frozen.clone()]);
+    let result = upload_review::finish_memory_review(&f.db, &input, true).unwrap();
+    assert_eq!(result["status"], "kept_local");
+    assert_eq!(
+        upload_review::finish_memory_review(&f.db, &input, true).unwrap(),
+        result
+    );
+    assert!(rt.block_on(upload_review::retry(&f.db, &input)).is_err());
+    assert!(f.outbox().is_empty());
+    let draft = db::rows(
+        &f.db,
+        "SELECT value FROM drafts WHERE id=?",
+        &[&result["draftId"].as_str()],
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    assert_eq!(draft["resource"], frozen["resource"]);
+    assert_eq!(draft["automaticSharing"], false);
+    assert_eq!(draft["conflictReview"], true);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "# Newer private local edits\n"
+    );
+}
+
+#[test]
+fn upgraded_memory_retry_retains_original_id_route_and_snapshot() {
+    let (f, mut input, _, mut frozen, _) = prepare();
+    frozen["resource"]["kind"] = json!("memory");
+    frozen["resource"]["logicalPath"] = json!("knowledge/release.md");
+    f.db.execute(
+        "UPDATE outbox SET value=?, error=? WHERE id=?",
+        rusqlite::params![
+            frozen.to_string(),
+            crate::memory_upload_review::LOCAL_REVIEW,
+            input["uploadId"].as_str()
+        ],
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let preview = rt.block_on(upload_review::preview(&f.db, &input)).unwrap();
+    input["previewToken"] = preview["previewToken"].clone();
+    let queued = upload_review::finish_memory_review(&f.db, &input, false).unwrap();
+    assert_eq!(queued, json!({"status":"queued","requestId":frozen["id"]}));
+    assert_eq!(
+        rt.block_on(upload_review::retry(&f.db, &input)).unwrap(),
+        queued
+    );
+    assert_eq!(f.outbox(), vec![frozen]);
+    assert!(f
+        .db
+        .query_row("SELECT error IS NULL FROM outbox", [], |r| r
+            .get::<_, bool>(0))
+        .unwrap());
+}

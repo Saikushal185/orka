@@ -156,7 +156,12 @@ export function QueuedUploadReview({
             Cancel
           </Button>
           {preview?.kind === "memory" && (
-            <Button size="sm" variant="secondary" disabled={busy || parentBusy || stale} onClick={() => void submit(true)}>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || parentBusy || stale}
+              onClick={() => void submit(true)}
+            >
               Keep as private draft
             </Button>
           )}
@@ -166,20 +171,28 @@ export function QueuedUploadReview({
             aria-busy={busy}
             onClick={() => void submit()}
           >
-            {busy ? "Queuing update…" : preview?.kind === "memory" ? "Retry after upgrade" : "Queue reviewed update"}
+            {busy
+              ? "Queuing update…"
+              : preview?.kind === "memory"
+                ? "Retry after upgrade"
+                : "Queue reviewed update"}
           </Button>
         </>
       }
     >
       <div className="changes-review-body">
-        {preview?.kind !== "memory" && <div className="review-versions" aria-label="Compared versions">
-          <span className="version-pill">
-            {preview ? `Shared version ${preview.revision}` : "Shared version"}
-          </span>
-          <span aria-hidden="true">to</span>
-          <span className="sr-only">compared with</span>
-          <span className="version-pill">Queued snapshot</span>
-        </div>}
+        {preview?.kind !== "memory" && (
+          <div className="review-versions" aria-label="Compared versions">
+            <span className="version-pill">
+              {preview
+                ? `Shared version ${preview.revision}`
+                : "Shared version"}
+            </span>
+            <span aria-hidden="true">to</span>
+            <span className="sr-only">compared with</span>
+            <span className="version-pill">Queued snapshot</span>
+          </div>
+        )}
         <h3>{preview?.title ?? title}</h3>
         {stale ? (
           <p role="alert">

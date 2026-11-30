@@ -14,7 +14,10 @@ pub(crate) fn reviewable(path: &str, error: Option<&str>, resource: &Value) -> b
     (crate::memory_upload_review::learned(path, resource)
         && matches!(
             error,
-            Some(crate::memory_upload_review::CONTEXT_LIMIT | crate::memory_upload_review::LOCAL_REVIEW)
+            Some(
+                crate::memory_upload_review::CONTEXT_LIMIT
+                    | crate::memory_upload_review::LOCAL_REVIEW
+            )
         ))
         || path == "/v2/sync/push"
             && error.is_some_and(|error| error.starts_with("409:"))
@@ -51,9 +54,7 @@ fn queued(db: &Connection, input: &Value) -> Result<Value> {
             &row["value"]["resource"],
         )
     {
-        return Err(
-            "Only a rejected plan upload can be reviewed here. Local work was kept.".into(),
-        );
+        return Err("This upload is unavailable for review. Local work was kept.".into());
     }
     Ok(row)
 }
@@ -313,10 +314,10 @@ pub(crate) async fn preview(db: &Connection, input: &Value) -> Result<Value> {
 
 pub(crate) async fn retry(db: &Connection, input: &Value) -> Result<Value> {
     let preview = saved_preview(db, input)?;
-    if preview["result"].is_object() {
-        return Ok(preview["result"].clone());
-    }
     if preview["kind"] == "memory" {
+        if preview["result"].is_object() {
+            return finish_memory_review(db, input, false);
+        }
         if !crate::memory_upload_review::supports(
             input["accountId"].as_str().ok_or("Sign in required")?,
             input["serviceOrigin"].as_str().ok_or("Choose a service")?,
@@ -326,6 +327,9 @@ pub(crate) async fn retry(db: &Connection, input: &Value) -> Result<Value> {
             return Err("Update the Orka service to support owner review, or keep the snapshot as a private draft.".into());
         }
         return finish_memory_review(db, input, false);
+    }
+    if preview["result"].is_object() {
+        return Ok(preview["result"].clone());
     }
     let latest = current(input).await?;
     retry_with_current(db, input, &latest)
@@ -340,6 +344,9 @@ fn memory_preview(db: &Connection, input: &Value, row: &Value) -> Result<Value> 
     let expires = chrono::Utc::now().timestamp() + 600;
     let mut preview = input.clone();
     preview["kind"] = json!("memory");
+    // Keeping a private copy is also possible while the source is disconnected.
+    preview["source"] =
+        source_identity(&active_context(db, input)?, resource).unwrap_or(Value::Null);
     preview["queue"] = row.clone();
     preview["expires"] = json!(expires);
     db::set(db, &format!("upload-preview:{token}"), &preview)?;
@@ -393,7 +400,9 @@ pub(crate) fn finish_memory_review(db: &Connection, input: &Value, keep: bool) -
             crate::projects::require_sharing(&tx, project, "memory")?;
         }
         let p = active_context(&tx, input)?;
-        source_identity(&p, resource)?;
+        if source_identity(&p, resource)? != preview["source"] {
+            return Err(CHANGED.into());
+        }
         tx.execute(
             "UPDATE outbox SET error=NULL WHERE project=? AND id=?",
             params![project, id],

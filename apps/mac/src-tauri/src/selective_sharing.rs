@@ -461,6 +461,24 @@ fn authorization(db: &Connection, queued: &Value) -> Result<Option<(String, Valu
     Ok(authorized.then(|| (origin.to_owned(), receipt)))
 }
 
+pub(crate) async fn replay_owner_decision(
+    db: &Connection,
+    owner: &str,
+    queued: &Value,
+) -> Result<Value> {
+    let (origin, _) = authorization(db, queued)?
+        .filter(|(_, receipt)| awaiting_owner(receipt))
+        .ok_or("Selected share authorization no longer matches this owner review")?;
+    sync::api_at(
+        owner,
+        &origin,
+        "POST",
+        "/v2/sharing/selected?memoryDecision=1",
+        Some(&queued["value"]),
+    )
+    .await
+}
+
 fn matching_review<'a>(
     requests: &'a Value,
     change: &Value,
@@ -551,7 +569,7 @@ async fn recover_legacy_share(
     Ok(None)
 }
 
-async fn project_reviews(owner: &str, origin: &str, project: &Value) -> Result<Value> {
+pub(crate) async fn project_reviews(owner: &str, origin: &str, project: &Value) -> Result<Value> {
     sync::api_at(
         owner,
         origin,
@@ -702,7 +720,9 @@ pub async fn send(db: &Connection, owner: &str, queued: &Value) -> Result<Value>
 }
 
 fn refused(error: &str) -> bool {
-    error != crate::memory_upload_review::LOCAL_REVIEW && sync::terminal_error(error) && !sync::project_held_error(error)
+    error != crate::memory_upload_review::LOCAL_REVIEW
+        && sync::terminal_error(error)
+        && !sync::project_held_error(error)
 }
 
 /// The outbox order reflects explicit reviews, including renewed reviews of the
@@ -925,8 +945,10 @@ async fn command_bound(
                 }
                 Err(error) => {
                     let error = if error == crate::memory_upload_review::CONTEXT_LIMIT
-                        && crate::memory_upload_review::learned(QUEUE_PATH, &queued["value"]["resource"])
-                    {
+                        && crate::memory_upload_review::learned(
+                            QUEUE_PATH,
+                            &queued["value"]["resource"],
+                        ) {
                         crate::memory_upload_review::LOCAL_REVIEW.to_owned()
                     } else {
                         error
