@@ -162,7 +162,7 @@ pub(crate) async fn refresh_waiting(
     let pending = queue
         .iter()
         .any(|row| held(row) && row["error"] == selective_sharing::OWNER_DECISION_PENDING);
-    let archived = db::rows(db, "SELECT json_object('id',id) FROM drafts WHERE project=? AND EXISTS (SELECT 1 FROM json_each(drafts.value,'$.retiredMemoryUploads') h WHERE json_extract(h.value,'$.status') IN ('unknown','pending'))", &[&id])?;
+    let archived = db::rows(db, "SELECT json_object('id',id) FROM drafts WHERE project=? AND EXISTS (SELECT 1 FROM json_each(drafts.value,'$.retiredMemoryUploads') h WHERE json_extract(h.value,'$.status') IN ('unknown','checked','pending'))", &[&id])?;
     let requests = if !pending && archived.is_empty() {
         Value::Null
     } else if project["governed"] == true {

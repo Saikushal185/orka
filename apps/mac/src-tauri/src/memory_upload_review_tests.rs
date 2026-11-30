@@ -118,7 +118,12 @@ async fn verify_memory_sync() {
         200,
         json!([unrelated]),
     ));
-    calls.push(("POST /v2/governance/action", list, 200, json!([summary])));
+    calls.push((
+        "POST /v2/governance/action",
+        list.clone(),
+        200,
+        json!([summary]),
+    ));
     calls.push(capabilities);
     let mut accepted = change["resource"].clone();
     accepted["projectId"] = project["id"].clone();
@@ -148,6 +153,17 @@ async fn verify_memory_sync() {
             json!({"event":{"resource":second,"conflicts":[]}}),
         ),
     ]);
+    let mut lost = change.clone();
+    lost["id"] = json!("lost-response");
+    let mut lost_review = summary.clone();
+    lost_review["id"] = lost["id"].clone();
+    lost_review["status"] = json!("pending");
+    calls.push((
+        "POST /v2/governance/action",
+        list,
+        200,
+        json!([lost_review]),
+    ));
     let server = tokio::spawn(serve(listener, calls));
     let drain = |mut db: rusqlite::Connection, p: Value, owner: String| async move {
         assert!(SyncPass::new(&mut db, &owner, None)
@@ -195,7 +211,6 @@ async fn verify_memory_sync() {
     indexer::queue(&db, "project", "/v2/sync/push", &old).unwrap();
     indexer::queue(&db, "project", "/v2/sync/push", &independent).unwrap();
     drain(db, project.clone(), owner.clone()).await;
-    server.await.unwrap();
     let db = db::open().unwrap();
     assert_eq!(
         crate::governance::resource(&db, "second-memory").unwrap(),
@@ -213,7 +228,22 @@ async fn verify_memory_sync() {
         [CONTEXT_LIMIT],
     )
     .unwrap();
+    // An ungoverned pull omits requests, so a checked archive from a lost 202 must
+    // still consult project-scoped summaries before it can be treated as settled.
+    let archive = json!({"id":"retired","projectId":"project","retiredMemoryUploads":{"lost-response":{"change":lost,"status":"unknown"}}});
+    db::upsert(&db, "drafts", "retired", "project", &archive).unwrap();
+    crate::governance::reconcile_request_page(&db, "project", &json!([]), true).unwrap();
+    assert_eq!(
+        crate::memory_upload::unsettled(&db, "project", &lost["resource"]).unwrap()[0]["status"],
+        "checked"
+    );
     drain(db, project, owner).await;
+    server.await.unwrap();
+    assert_eq!(
+        crate::memory_upload::unsettled(&db::open().unwrap(), "project", &lost["resource"])
+            .unwrap()[0]["status"],
+        "pending"
+    );
     assert_eq!(
         db::open()
             .unwrap()
