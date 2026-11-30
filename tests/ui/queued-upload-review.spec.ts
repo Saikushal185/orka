@@ -11,10 +11,14 @@ async function loadFixture(
 
 async function openReview(page: Page) {
   await page.locator(".workspace-header .sync-status").click();
-  await page
-    .getByRole("region", { name: "Changes that need review" })
-    .getByRole("group", { name: "Release checklist in Product", exact: true })
-    .getByRole("button", { name: "Review upload", exact: true })
+  const row = page
+    .getByRole("dialog", { name: "Sync status and notifications" })
+    .getByRole("list", { name: "Product" })
+    .getByRole("listitem")
+    .filter({ hasText: "Release checklist" });
+  await expect(row).toContainText("Shared version changed since you queued it");
+  await row
+    .getByRole("button", { name: "Review Release checklist", exact: true })
     .click();
   return page.getByRole("dialog", {
     name: "Review queued upload",
@@ -214,12 +218,18 @@ for (const action of ["keep", "retry"] as const) {
   }) => {
     await syncAttentionFixture(page, { memoryUploadReview: "held" });
     await page.goto("/");
-    await page.locator(".workspace-header .sync-status").click();
-    const row = page.getByRole("group", {
-      name: "Release notes in Product",
-      exact: true,
-    });
-    await row.getByRole("button", { name: "Review upload" }).click();
+    const status = page.locator(".workspace-header .sync-status");
+    await expect(status).toHaveAccessibleName("Needs you, 1 item");
+    await status.click();
+    const needsYou = page
+      .getByRole("dialog", { name: "Sync status and notifications" })
+      .getByRole("tabpanel", { name: "Needs you 1", exact: true });
+    const row = needsYou
+      .getByRole("listitem")
+      .filter({ hasText: "Release notes" });
+    await row
+      .getByRole("button", { name: "Review Release notes", exact: true })
+      .click();
     const dialog = page.getByRole("dialog", { name: "Review queued upload" });
     await expect(dialog).toContainText("rollback steps");
     await expect(dialog.getByText(/Shared version/)).toHaveCount(0);

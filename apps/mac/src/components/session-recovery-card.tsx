@@ -152,7 +152,7 @@ export function SessionRecoveryCard({
   const heading = `${episode.sessions.length} deleted sessions have incoming copies`;
   return (
     <section
-      className="sync-menu-notification"
+      className="session-recovery-card"
       role="group"
       aria-label={heading}
     >

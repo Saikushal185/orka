@@ -9,6 +9,8 @@ declare global {
       failUploadPreview?: boolean;
       uploadReviewFailure?: string;
       uploadPreviewCount: number;
+      /** Commands that reject with this message. */
+      fail?: Record<string, string>;
       failRecoveryId?: string;
     };
   }
@@ -348,6 +350,7 @@ export async function syncAttentionFixture(
               : fixture.state;
           if (name === "sync_progress") return { user: "user", progress: null };
           fixture.calls.push({ name, args });
+          if (fixture.fail?.[name]) throw new Error(fixture.fail[name]);
           if (name === "resolve_session_recovery") {
             const current = fixture.state.resources.find(
               (r) => r.resourceId === args?.id,

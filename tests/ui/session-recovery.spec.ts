@@ -5,12 +5,13 @@ test.beforeEach(async ({ page }) => {
   await syncAttentionFixture(page, { sessionRecovery: true });
   await page.goto("/");
   const status = page.locator(".workspace-header .sync-status");
-  await expect(status).toHaveAttribute(
-    "aria-label",
-    "Needs attention, 1 notification",
-  );
+  await expect(status).toHaveAccessibleName("Needs you, 1 item");
   await status.click();
-  await page.getByText("Review sessions", { exact: true }).click();
+  const needsYou = page
+    .getByRole("dialog", { name: "Sync status and notifications" })
+    .getByRole("tabpanel", { name: "Needs you 1", exact: true });
+  await expect(needsYou.getByRole("listitem")).toHaveCount(1);
+  await needsYou.getByText("Review sessions", { exact: true }).click();
 });
 
 test("owner selection queues pinned choices and reports changed sessions individually", async ({
@@ -125,7 +126,7 @@ test("all queued choices leave the outcome visible after the attention list refr
   await expect(page.getByText("3 choices queued for sync")).toBeVisible();
   await expect(
     page.locator(".workspace-header .sync-status"),
-  ).not.toHaveAttribute("aria-label", /notification/, { timeout: 8000 });
+  ).toHaveAccessibleName("Changes pending", { timeout: 8000 });
   await expect(page.getByText("3 choices queued for sync")).toBeVisible();
   await page.getByRole("button", { name: "Dismiss", exact: true }).click();
   await expect(page.getByText("3 choices queued for sync")).toHaveCount(0);

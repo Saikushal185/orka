@@ -21,7 +21,7 @@ export interface RecoveryEpisode {
 }
 
 export function recoveryEpisodes(
-  state: Snapshot,
+  state: Pick<Snapshot, "resources" | "outbox" | "user">,
   items: AttentionItem[],
   projectId?: string,
 ) {
