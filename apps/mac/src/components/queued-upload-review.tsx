@@ -1,11 +1,9 @@
 import { useProductView } from "./desktop-usage.js";
-import { XIcon } from "lucide-react";
 import { invoke } from "./product-command.js";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "./button.js";
-import { IconButton } from "./icon-button.js";
-import { Overlay } from "./overlay.js";
 import { ResourceContent } from "./resource-content.js";
+import { Modal } from "./modal.js";
 import { FileReview } from "./file-review.js";
 import type { FileManifestEntry } from "./diff-model.js";
 import { handleReviewTab } from "./review-focus.js";
@@ -42,7 +40,7 @@ export function QueuedUploadReview({
   stale: boolean;
   parentBusy: boolean;
   onClose: () => void;
-  onRefresh: () => Promise<void>;
+  onRefresh: () => Promise<unknown>;
   onNotice: (message: string) => void;
 }) {
   const [preview, setPreview] = useState<UploadPreview | null>(null);
@@ -107,7 +105,7 @@ export function QueuedUploadReview({
     } catch (failure: unknown) {
       if (mounted.current) {
         setError(String(failure));
-        setPreview(null);
+        if (preview.kind !== "memory") setPreview(null);
       }
     } finally {
       submitting.current = false;
@@ -115,8 +113,7 @@ export function QueuedUploadReview({
     }
   };
   return (
-    <Overlay
-      open
+    <Modal
       title="Review queued upload"
       className="changes-review-modal"
       onClose={() => {
@@ -136,33 +133,53 @@ export function QueuedUploadReview({
           document.querySelector<HTMLElement>(".workspace-header .sync-status")
         )?.focus();
       }}
-    >
-      <header className="review-header">
-        <div className="review-heading">
-          <h2>Review queued upload</h2>
-          {preview?.kind !== "memory" && (
-            <div className="review-versions" aria-label="Compared versions">
-              <span className="version-pill">
-                {preview
-                  ? `Shared version ${preview.revision}`
-                  : "Shared version"}
-              </span>
-              <span aria-hidden="true">to</span>
-              <span className="sr-only">compared with</span>
-              <span className="version-pill">Queued snapshot</span>
-            </div>
+      size="wide"
+      closeLabel="Close queued upload review"
+      closeDisabled={busy}
+      footer={
+        <>
+          {!loading && !preview && !stale && (
+            <Button
+              size="sm"
+              disabled={busy || parentBusy}
+              onClick={() => setAttempt((value) => value + 1)}
+            >
+              Review latest version
+            </Button>
           )}
-        </div>
-        <IconButton
-          icon={XIcon}
-          size="sm"
-          variant="tertiary"
-          aria-label="Close queued upload review"
-          disabled={busy}
-          onClick={onClose}
-        />
-      </header>
+          <Button
+            size="sm"
+            variant="tertiary"
+            disabled={busy}
+            onClick={onClose}
+          >
+            Cancel
+          </Button>
+          {preview?.kind === "memory" && (
+            <Button size="sm" variant="secondary" disabled={busy || parentBusy || stale} onClick={() => void submit(true)}>
+              Keep as private draft
+            </Button>
+          )}
+          <Button
+            size="sm"
+            disabled={busy || parentBusy || loading || !preview || stale}
+            aria-busy={busy}
+            onClick={() => void submit()}
+          >
+            {busy ? "Queuing update…" : preview?.kind === "memory" ? "Retry after upgrade" : "Queue reviewed update"}
+          </Button>
+        </>
+      }
+    >
       <div className="changes-review-body">
+        {preview?.kind !== "memory" && <div className="review-versions" aria-label="Compared versions">
+          <span className="version-pill">
+            {preview ? `Shared version ${preview.revision}` : "Shared version"}
+          </span>
+          <span aria-hidden="true">to</span>
+          <span className="sr-only">compared with</span>
+          <span className="version-pill">Queued snapshot</span>
+        </div>}
         <h3>{preview?.title ?? title}</h3>
         {stale ? (
           <p role="alert">
@@ -198,39 +215,6 @@ export function QueuedUploadReview({
           </>
         )}
       </div>
-      <footer className="review-footer">
-        {!loading && !preview && !stale && (
-          <Button
-            disabled={busy || parentBusy}
-            onClick={() => setAttempt((value) => value + 1)}
-          >
-            Review latest version
-          </Button>
-        )}
-        <Button variant="tertiary" disabled={busy} onClick={onClose}>
-          Cancel
-        </Button>
-        {preview?.kind === "memory" && (
-          <Button
-            variant="secondary"
-            disabled={busy || parentBusy || stale}
-            onClick={() => void submit(true)}
-          >
-            Keep as private draft
-          </Button>
-        )}
-        <Button
-          disabled={busy || parentBusy || loading || !preview || stale}
-          aria-busy={busy}
-          onClick={() => void submit()}
-        >
-          {busy
-            ? "Saving…"
-            : preview?.kind === "memory"
-              ? "Retry after upgrade"
-              : "Queue reviewed update"}
-        </Button>
-      </footer>
-    </Overlay>
+    </Modal>
   );
 }

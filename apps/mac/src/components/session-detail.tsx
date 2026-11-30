@@ -2,22 +2,19 @@ import React from "react";
 import { DownloadIcon } from "lucide-react";
 import type { SessionConflict } from "@portable/protocol";
 import type { Project, ProjectResource as Resource } from "../types.js";
-import { Button } from "./button.js";
 import { IconButton } from "./icon-button.js";
-import { ReaderState } from "./skill-state.js";
 import { ConflictPanel } from "./conflict-panel.js";
 import { CopyLinkButton } from "./copy-link-button.js";
 import {
   ResourceMenuButton,
-  fileSize,
   resourceViewMenuActions,
 } from "./resource-menu.js";
 import { useDetailLayout } from "./detail-layout.js";
 import { detailFacts, detailMeta, sharingStatus } from "./detail-facts.js";
-import { ResourceContent } from "./resource-content.js";
 import { SegmentedControl } from "./segmented-control.js";
 import { SessionLauncher } from "./session-launcher.js";
 import { SessionView } from "./session-view.js";
+import { TranscriptReader } from "./transcript-reader.js";
 import { useMemberLabel } from "./member-names.js";
 import { SkillActionTooltip } from "./skill-action-tooltip.js";
 import { useToasts } from "./toasts.js";
@@ -60,8 +57,13 @@ export function SessionDetail({
   const layout = useDetailLayout();
   const { notify } = useToasts();
   const author = useMemberLabel(user)(resource.updatedBy);
+  const resourceConflicts = conflicts.filter(
+    (conflict) => conflict.resourceId === resource.resourceId,
+  );
   const shared = !resource.local && resource.revision > 0;
   const menuActions = resourceViewMenuActions(view, true);
+  const { sessionSelection } = view;
+  const version = view.sessionVersion ?? resource;
   const notes = [
     resource.local && "This session is on this Mac and hasn’t been shared.",
     resource.localChanges &&
@@ -71,81 +73,54 @@ export function SessionDetail({
 
   return (
     <SessionView
+      key={view.sessionVersion ? "comparison" : "session"}
       id={resource.resourceId}
-      contentKey={resource.files.map((file) => file.hash).join(":")}
+      contentKey={view.sessionContentKey}
       refreshOnMount={Boolean(
         resource.local || resource.localChanges || resource.fork,
       )}
       conflictId={view.preview}
-      source={resource.source}
+      source={version.source}
       mode={view.fullTranscript ? "transcript" : "conversation"}
       raw={view.rawMarkdown}
-      transcript={
-        <ResourceContent
-          inspection={view.inspection}
-          error={view.inspectionError}
-          onRetry={view.retryInspection}
-          changes={false}
-          markdown={false}
-          tooLarge={({ size, sessionSnapshot }) => (
-            <ReaderState
-              illustration="preview-unavailable"
-              title="Transcript too large to show here"
-              message={`This transcript is ${fileSize(size)}. Download the ${sessionSnapshot.conflictId ? "incoming version" : "session"} to read the full transcript.`}
-              action={
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={busy}
-                  onClick={() =>
-                    void actions.exportZip(sessionSnapshot, () =>
-                      notify({
-                        kind: "error",
-                        title:
-                          "Session changed. Reopen the transcript to download.",
-                      }),
-                    )
-                  }
-                >
-                  {sessionSnapshot.conflictId
-                    ? "Download incoming version"
-                    : "Download session"}
-                </Button>
-              }
-            />
-          )}
-          errorState={
-            <ReaderState
-              tone={offline ? "status" : "alert"}
-              illustration={
-                offline ? "file-unavailable-offline" : "preview-unavailable"
-              }
-              title={
-                offline
-                  ? "Transcript unavailable offline"
-                  : "Couldn’t load the transcript"
-              }
-              message={offline ? "Reconnect and sync to load it." : undefined}
-              action={
-                <Button
-                  size="sm"
-                  variant="tertiary"
-                  onClick={view.retryInspection}
-                >
-                  Retry
-                </Button>
-              }
-            />
+      transcript={(readerRef) => (
+        <TranscriptReader
+          key={JSON.stringify([
+            scope,
+            deviceId,
+            project.id,
+            resource.resourceId,
+            version.revision,
+            version.source,
+            version.files.map(({ path, hash }) => [path, hash]),
+            view.preview,
+          ])}
+          readerRef={readerRef}
+          id={resource.resourceId}
+          conflictId={view.preview}
+          busy={busy || sessionSelection === null}
+          offline={offline}
+          onReady={view.onTranscriptReady}
+          onDownload={(snapshot) =>
+            void actions.exportZip(
+              snapshot ?? sessionSelection ?? undefined,
+              () =>
+                notify({
+                  kind: "error",
+                  title: "Session changed. Reopen the transcript to download.",
+                }),
+            )
           }
         />
-      }
+      )}
       offline={offline}
       shell={{
         layout,
         label: "Session",
         className: "resource-detail--session session-view",
-        resource,
+        resource: resource.deleted ? undefined : resource,
         file: view.file,
+        sessionSelection,
         menuActions,
         title,
         status: (resource.fork || sharingStatus(resource)) && (
@@ -186,12 +161,15 @@ export function SessionDetail({
         ),
         infoActions: !resource.deleted && (
           <div className="detail-info-actions">
-            <ResourceMenuButton
-              resource={resource}
-              file={view.file}
-              extraActions={menuActions}
-            />
-            {shared && (
+            {!resource.deleted && (
+              <ResourceMenuButton
+                resource={resource}
+                file={view.file}
+                sessionSelection={sessionSelection}
+                extraActions={menuActions}
+              />
+            )}
+            {shared && !resource.deleted && (
               <SkillActionTooltip label="Copy session link">
                 <CopyLinkButton
                   usageEvent="resource_link_copied"
@@ -204,16 +182,18 @@ export function SessionDetail({
                 />
               </SkillActionTooltip>
             )}
-            <SkillActionTooltip label="Download session">
-              <IconButton
-                icon={DownloadIcon}
-                size="sm"
-                variant="tertiary"
-                aria-label="Download session"
-                disabled={busy}
-                onClick={() => void actions.exportZip()}
-              />
-            </SkillActionTooltip>
+            {!view.fullTranscript && sessionSelection !== null && (
+              <SkillActionTooltip label="Download session">
+                <IconButton
+                  icon={DownloadIcon}
+                  size="sm"
+                  variant="tertiary"
+                  aria-label="Download session"
+                  disabled={busy}
+                  onClick={() => void actions.exportZip(sessionSelection)}
+                />
+              </SkillActionTooltip>
+            )}
           </div>
         ),
         primaryActions: !resource.deleted && (
@@ -223,50 +203,42 @@ export function SessionDetail({
             scope={scope}
             busy={busy}
             actions={actions}
+            sessionSelection={sessionSelection}
             onError={onError}
           />
         ),
-        context: conflicts
-          .filter((conflict) => conflict.resourceId === resource.resourceId)
-          .map((conflict) => (
-            <ConflictPanel
-              key={conflict.id}
-              conflict={conflict}
-              deviceId={deviceId}
-              user={user}
-              owner={resource.owner}
-              sharingOff={
-                resource.deleted && project.sharing?.session === false
-              }
-              recovery={resource.deleted && !conflict.candidate.deleted}
-              multipleCandidates={
-                conflicts.filter((c) => c.resourceId === resource.resourceId)
-                  .length > 1
-              }
-              canCopy={
-                !resource.deleted ||
-                (conflict.candidate.owner === user &&
-                  (!resource.access ||
-                    (resource.access.mode !== "hidden" &&
-                      (!resource.access.create ||
-                        resource.access.create === "publish"))))
-              }
-              canPublish={
-                !resource.access || resource.access.mode === "publish"
-              }
-              busy={busy}
-              preview={view.preview}
-              onPreview={view.setPreview}
-              onResolve={(action, conflictId, selected) =>
-                void actions.sessionAction(
-                  action,
-                  conflictId,
-                  selected,
-                  resource.deleted && !conflict.candidate.deleted,
-                )
-              }
-            />
-          )),
+        context: resourceConflicts.map((conflict) => (
+          <ConflictPanel
+            key={conflict.id}
+            conflict={conflict}
+            deviceId={deviceId}
+            user={user}
+            owner={resource.owner}
+            sharingOff={resource.deleted && project.sharing?.session === false}
+            recovery={resource.deleted && !conflict.candidate.deleted}
+            multipleCandidates={resourceConflicts.length > 1}
+            canCopy={
+              !resource.deleted ||
+              (conflict.candidate.owner === user &&
+                (!resource.access ||
+                  (resource.access.mode !== "hidden" &&
+                    (!resource.access.create ||
+                      resource.access.create === "publish"))))
+            }
+            canPublish={!resource.access || resource.access.mode === "publish"}
+            busy={busy}
+            preview={view.preview}
+            onPreview={view.setPreview}
+            onResolve={(action, conflictId, selected) =>
+              void actions.sessionAction(
+                action,
+                conflictId,
+                selected,
+                resource.deleted && !conflict.candidate.deleted,
+              )
+            }
+          />
+        )),
         toolbar: (
           <SegmentedControl
             label="Session view"

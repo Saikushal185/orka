@@ -193,8 +193,32 @@ export interface LocalDraft {
   archivedAt?: string;
 }
 export interface SessionSnapshotDownload {
-  conflictId?: string;
+  conflictId?: string | null;
   snapshotHash: string;
+}
+export type SessionSnapshotSelection =
+  | SessionSnapshotDownload
+  | {
+      conflictId?: string;
+      reviewed: Pick<
+        WorkspaceResource,
+        "projectId" | "resourceId" | "source"
+      > & {
+        files: Pick<Resource["files"][number], "path" | "hash">[];
+      };
+    };
+
+export interface SessionTranscriptOpen {
+  readerId: string;
+  sessionSnapshot: SessionSnapshotDownload | null;
+  removed?: boolean;
+}
+
+export interface SessionTranscriptRange {
+  offset: number;
+  text: string;
+  nextOffset: number;
+  eof: boolean;
 }
 
 export type Inspection = {
@@ -209,7 +233,7 @@ export type Inspection = {
       tooLarge: true;
       content: null;
       size: number;
-      sessionSnapshot: SessionSnapshotDownload;
+      sessionSnapshot: SessionSnapshotSelection;
     }
 );
 export interface SessionMessage {
