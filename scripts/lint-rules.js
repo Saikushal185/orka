@@ -1,4 +1,5 @@
 // Renderer rules that each encode one recurring review finding.
+import path from "node:path";
 
 const textMatchers = new Set([
   "includes",
@@ -132,11 +133,53 @@ const noColorLiteral = {
   },
 };
 
+function area(file) {
+  const [, inside] = file.split("/apps/mac/src/");
+  if (inside === undefined) return undefined;
+  const parts = inside.split("/");
+  if (parts[0] === "components") return parts[1];
+  return parts.length > 1 ? parts[0] : "app";
+}
+
+const featureBoundaries = {
+  meta: {
+    type: "problem",
+    schema: [
+      {
+        type: "object",
+        additionalProperties: { type: "array", items: { type: "string" } },
+      },
+    ],
+    messages: {
+      boundary:
+        "{{from}} may not import from {{to}}. Move the shared piece down into ui, platform or lib, or add the dependency to featureDependencies in eslint.config.js with a reason.",
+    },
+  },
+  create(context) {
+    const from = area(context.filename);
+    const allowed = context.options[0]?.[from ?? ""];
+    if (!from || !allowed) return {};
+    const check = (node, source) => {
+      if (typeof source !== "string" || !source.startsWith(".")) return;
+      const to = area(path.resolve(path.dirname(context.filename), source));
+      if (to && to !== from && !allowed.includes(to))
+        context.report({ node, messageId: "boundary", data: { from, to } });
+    };
+    return {
+      ImportDeclaration: (node) => check(node, node.source.value),
+      ExportNamedDeclaration: (node) => check(node, node.source?.value),
+      ExportAllDeclaration: (node) => check(node, node.source.value),
+      ImportExpression: (node) => check(node, node.source.value),
+    };
+  },
+};
+
 export default {
   rules: {
     "no-error-text-match": noErrorTextMatch,
     "no-direct-web-link": noDirectWebLink,
     "no-new-overlay-primitive": noNewOverlayPrimitive,
     "no-color-literal": noColorLiteral,
+    "feature-boundaries": featureBoundaries,
   },
 };

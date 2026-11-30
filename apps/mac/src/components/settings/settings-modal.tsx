@@ -7,19 +7,25 @@ import {
   useState,
 } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import { invoke } from "../product-command.js";
+import { invoke } from "../platform/product-command.js";
 import { listen } from "@tauri-apps/api/event";
 import { forgetShapes } from "skullet";
 import type { Snapshot } from "../../types.js";
-import { Button } from "../button.js";
-import { Modal } from "../modal.js";
-import { Switch } from "../switch.js";
-import { SegmentedControl } from "../segmented-control.js";
-import { ActivityIndicator } from "../activity-indicator.js";
-import { LoadingRegion } from "../loading-region.js";
-import { productAction, DesktopUsageScreen } from "../desktop-usage.js";
-import { legacySharing, ProjectSharingChoices } from "../project-sharing.js";
-import { useConnectProject } from "../use-project-setup.js";
+import { Button } from "../ui/button.js";
+import { Modal } from "../ui/modal.js";
+import { Switch } from "../ui/switch.js";
+import { SegmentedControl } from "../ui/segmented-control.js";
+import { ActivityIndicator } from "../ui/activity-indicator.js";
+import { LoadingRegion } from "../ui/loading-region.js";
+import {
+  productAction,
+  DesktopUsageScreen,
+} from "../platform/desktop-usage.js";
+import {
+  legacySharing,
+  ProjectSharingChoices,
+} from "../projects/project-sharing.js";
+import { useConnectProject } from "../projects/use-project-setup.js";
 import {
   SettingsNavigation,
   type SettingsSection,
@@ -35,7 +41,7 @@ import { SettingsHeading, type SettingsEditor } from "./settings-shared.js";
 
 import { SettingsUpdates } from "./settings-updates.js";
 import { SettingsPluginConnections } from "./settings-plugin-connections.js";
-import type { DesktopUpdates } from "../use-desktop-updates.js";
+import type { DesktopUpdates } from "../updates/use-desktop-updates.js";
 
 export interface SettingsNavigationHandle {
   requestExit: (

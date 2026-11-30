@@ -7,66 +7,131 @@ import orka from "./scripts/lint-rules.js";
 
 // Onboarding is a full-screen sequence rather than a dialog.
 const dialogOwners = [
-  "apps/mac/src/components/modal.tsx",
+  "apps/mac/src/components/ui/modal.tsx",
   "apps/mac/src/components/onboarding/**",
 ];
 const dialogImport = {
   name: "@radix-ui/react-dialog",
   message:
-    "Use Modal or Drawer from components/modal.js so every dialog shares one frame.",
+    "Use Modal or Drawer from components/ui/modal.js so every dialog shares one frame.",
 };
 // Usage delivery sits below the bridge, which records through it. Tests import the mock.
 const bridgeOwners = [
-  "apps/mac/src/components/product-command.ts",
-  "apps/mac/src/components/desktop-usage.tsx",
+  "apps/mac/src/components/platform/product-command.ts",
+  "apps/mac/src/components/platform/desktop-usage.tsx",
   "apps/mac/src/**/*.test.{ts,tsx}",
 ];
 const bridgeImport = {
   name: "@tauri-apps/api/core",
   importNames: ["invoke"],
   message:
-    "Use invoke from components/product-command.js so command names are checked and outcomes are recorded once.",
+    "Use invoke from components/platform/product-command.js so command names are checked and outcomes are recorded once.",
 };
 
 const component = (...names) =>
   names.map((name) => `apps/mac/src/components/${name}`);
 // Modules whose job is to turn native and service error text into a status.
 const errorClassifiers = component(
-  "project-invite.ts",
-  "sync-issues.ts",
-  "sync-panel-model.ts",
-  "toast-copy.ts",
+  "projects/project-invite.ts",
+  "sync/sync-issues.ts",
+  "sync/sync-panel-model.ts",
+  "ui/toast-copy.ts",
 );
 // Screens that still match error text inline. Remove a file once it calls a classifier.
 const unclassifiedErrors = component(
-  "governance-dialog.tsx",
+  "access/governance-dialog.tsx",
   "onboarding/recovery-step.tsx",
   "onboarding/use-onboarding.ts",
   "settings/settings-danger.tsx",
   "settings/settings-members.tsx",
   "settings/settings-modal.tsx",
   "settings/settings-permissions.tsx",
-  "sign-in-form.tsx",
-  "use-repositories.ts",
+  "account/sign-in-form.tsx",
+  "projects/use-repositories.ts",
 );
 // Each hands its URL to a native command and reports a failed handoff.
 const webLinkOwners = component(
-  "desktop-updates.tsx",
-  "onboarding-auth-layout.tsx",
-  "resource-content.tsx",
+  "updates/desktop-updates.tsx",
+  "account/onboarding-auth-layout.tsx",
+  "reader/resource-content.tsx",
 );
 const overlayOwners = component(
-  "desktop-updates.tsx",
-  "global-skill-import.tsx",
-  "index-access.tsx",
-  "index-menus.tsx",
-  "item-menu.tsx",
-  "permission-select.tsx",
-  "project-navigation.tsx",
-  "repository-filter.tsx",
-  "resource-actions.tsx",
-  "sync-menu.tsx",
+  "updates/desktop-updates.tsx",
+  "skills/global-skill-import.tsx",
+  "library/index-access.tsx",
+  "library/index-menus.tsx",
+  "ui/item-menu.tsx",
+  "access/permission-select.tsx",
+  "workspace/project-navigation.tsx",
+  "projects/repository-filter.tsx",
+  "library/resource-actions.tsx",
+  "sync/sync-menu.tsx",
 );
+
+// What each renderer folder may import, besides itself. The first four are layers:
+// nothing in them may reach up into a feature. The rest record today's feature
+// dependencies so a new one is a deliberate edit here.
+const shared = ["app", "hooks", "lib", "platform", "ui"];
+const featureDependencies = {
+  lib: ["app"],
+  hooks: ["app", "lib"],
+  platform: ["app", "lib"],
+  // loading-region clears permission drafts when a scope changes.
+  ui: ["app", "hooks", "lib", "platform", "settings"],
+  connectors: shared,
+  dev: shared,
+  "menu-bar": shared,
+  updates: shared,
+  account: [...shared, "projects"],
+  access: [...shared, "library", "projects", "reader", "sharing", "workspace"],
+  env: [...shared, "access", "library", "projects"],
+  library: [
+    ...shared,
+    "access",
+    "projects",
+    "reader",
+    "sessions",
+    "sharing",
+    "skills",
+    "sync",
+  ],
+  onboarding: [...shared, "access", "account", "projects", "sync"],
+  projects: [...shared, "access", "library", "sync", "workspace"],
+  reader: [...shared, "access", "library", "projects", "sessions", "skills"],
+  sessions: [...shared, "access", "library", "projects", "reader", "skills"],
+  settings: [
+    ...shared,
+    "access",
+    "account",
+    "connectors",
+    "library",
+    "onboarding",
+    "projects",
+    "sync",
+    "updates",
+    "workspace",
+  ],
+  sharing: [
+    ...shared,
+    "access",
+    "library",
+    "projects",
+    "reader",
+    "skills",
+    "sync",
+  ],
+  skills: [
+    ...shared,
+    "access",
+    "library",
+    "projects",
+    "reader",
+    "sharing",
+    "sync",
+  ],
+  sync: [...shared, "access", "library", "projects", "workspace"],
+  workspace: [...shared, "access", "library", "sessions", "skills", "sync"],
+};
 
 export default defineConfig(
   {
@@ -140,6 +205,7 @@ export default defineConfig(
       "orka/no-direct-web-link": "error",
       "orka/no-new-overlay-primitive": "error",
       "orka/no-color-literal": "error",
+      "orka/feature-boundaries": ["error", featureDependencies],
     },
   },
   {
@@ -156,7 +222,7 @@ export default defineConfig(
   },
   {
     // Probes CSS relative-color support; the string is not a style.
-    files: ["apps/mac/src/components/pierre-diffs-compat.ts"],
+    files: ["apps/mac/src/components/reader/pierre-diffs-compat.ts"],
     rules: { "orka/no-color-literal": "off" },
   },
   {

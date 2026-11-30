@@ -3,9 +3,9 @@ import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Button } from "../apps/mac/src/components/button.js";
-import { Icon, type ControlSize } from "../apps/mac/src/components/icon.js";
-import { IconButton } from "../apps/mac/src/components/icon-button.js";
+import { Button } from "../apps/mac/src/components/ui/button.js";
+import { Icon, type ControlSize } from "../apps/mac/src/components/ui/icon.js";
+import { IconButton } from "../apps/mac/src/components/ui/icon-button.js";
 import postcss from "postcss";
 
 // Render the actual components with production CSS, so the review artifact

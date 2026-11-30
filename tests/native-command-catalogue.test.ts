@@ -26,7 +26,10 @@ await test("renderer command names match the native handler", () => {
     .filter(Boolean)
     .map((name) => renamed.get(name) ?? name);
   const renderer = readFileSync(
-    new URL("../apps/mac/src/components/native-command.ts", import.meta.url),
+    new URL(
+      "../apps/mac/src/components/platform/native-command.ts",
+      import.meta.url,
+    ),
     "utf8",
   );
   assert.deepEqual(

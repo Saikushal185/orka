@@ -17,7 +17,7 @@ const eslint = new ESLint({
   ],
 });
 
-async function rules(code: string, file = "zz-lint-sample.tsx") {
+async function rules(code: string, file = "ui/zz-lint-sample.tsx") {
   const [result] = await eslint.lintText(code, {
     filePath: `apps/mac/src/components/${file}`,
   });
@@ -43,7 +43,7 @@ await test("error wording is classified, not matched on screen", async () => {
   assert.deepEqual(
     await rules(
       "export const a = (error: string) => /symlink/i.test(error);",
-      "sync-issues.ts",
+      "sync/sync-issues.ts",
     ),
     [],
   );
@@ -77,7 +77,7 @@ await test("menus, popovers and selects come from existing components", async ()
   assert.deepEqual(
     await rules(
       'import * as P from "@radix-ui/react-popover";\nexport default P;',
-      "sync-menu.tsx",
+      "sync/sync-menu.tsx",
     ),
     [],
   );
@@ -95,4 +95,49 @@ await test("colors come from design-system tokens", async () => {
     'export const a = "PR #205 fixed it";',
   ])
     assert.deepEqual(await rules(code), [], code);
+});
+
+await test("folders import only what their boundary allows", async () => {
+  const boundary = ["orka/feature-boundaries"];
+  assert.deepEqual(
+    await rules(
+      'import { a } from "../skills/skill-state.js";\nexport default a;',
+      "ui/zz-lint-sample.tsx",
+    ),
+    boundary,
+  );
+  assert.deepEqual(
+    await rules(
+      'export { a } from "../library/index-pages.js";',
+      "connectors/zz-lint-sample.tsx",
+    ),
+    boundary,
+  );
+  assert.deepEqual(
+    await rules(
+      'export const a = () => import("../sharing/share-dialog.js");',
+      "platform/zz-lint-sample.ts",
+    ),
+    boundary,
+  );
+  for (const [code, file] of [
+    [
+      'import { a } from "../platform/desktop-usage.js";\nexport default a;',
+      "ui/zz-lint-sample.tsx",
+    ],
+    [
+      'import { a } from "./button.js";\nexport default a;',
+      "ui/zz-lint-sample.tsx",
+    ],
+    [
+      'import { a } from "../projects/project-sources.js";\nexport default a;',
+      "account/zz-lint-sample.tsx",
+    ],
+    [
+      'import { a } from "../../types.js";\nexport default a;',
+      "connectors/zz-lint-sample.tsx",
+    ],
+    ['import { a } from "react";\nexport default a;', "ui/zz-lint-sample.tsx"],
+  ])
+    assert.deepEqual(await rules(code, file), [], code);
 });

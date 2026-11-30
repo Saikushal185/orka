@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { LocalDraft, ProjectResource } from "../apps/mac/src/types.js";
-import { skillDraft } from "../apps/mac/src/components/skill-review-state.js";
+import { skillDraft } from "../apps/mac/src/components/skills/skill-review-state.js";
 
 const resource = {
   resourceId: "skill",
