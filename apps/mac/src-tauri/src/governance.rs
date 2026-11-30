@@ -986,20 +986,28 @@ pub async fn governance_command(action: String, input: Value) -> Result<Value> {
                 }
             }
             if let Some(revision) = input.get("reviewedRevision") {
-                let prepared=crate::context_sharing::publication_resource(&db,project_id,&draft["resource"])?;
+                let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+                draft=db::rows(&tx,"SELECT value FROM drafts WHERE id=? AND project=?",&[&id,&project_id])?.into_iter().next().ok_or("Draft unavailable")?;
+                let prepared=crate::context_sharing::publication_resource(&tx,project_id,&draft["resource"])?;
                 let resource_id = prepared["resourceId"].as_str().ok_or("Missing resource")?;
-                let current = db::rows(&db, "SELECT value FROM resources WHERE id=? AND project=?", &[&resource_id, &project_id])?
+                let current = db::rows(&tx, "SELECT value FROM resources WHERE id=? AND project=?", &[&resource_id, &project_id])?
                     .first().and_then(|resource| resource["revision"].as_u64()).unwrap_or(0);
                 if revision.as_u64() != Some(current)
+                    || input.get("reviewedFiles").is_some_and(|files|files!=&draft["resource"]["files"])
                     || (!draft["submission"].is_null() && revision != &draft["submission"]["baseRevision"]) {
                     return Err("Local or shared files changed; review the update again".into());
                 }
-                crate::memory_upload::allow_reviewed(&db,project_id,&draft,&input)?;
-                // The reviewed predecessor can have the same content-derived draft ID.
-                draft=db::rows(&db,"SELECT value FROM drafts WHERE id=? AND project=?",&[&id,&project_id])?.into_iter().next().ok_or("Draft unavailable")?;
+                let released=crate::memory_upload::allow_reviewed(&tx,project_id,&draft,&input)?;
+                if released {
+                    // The previous submission can share this draft ID after A → B → A.
+                    draft=db::rows(&tx,"SELECT value FROM drafts WHERE id=? AND project=?",&[&id,&project_id])?.into_iter().next().ok_or("Draft unavailable")?;
+                    draft.as_object_mut().ok_or("Invalid draft")?.remove("memoryUploadReview");
+                    draft["automaticSharing"]=json!(false);
+                }
                 draft["baseRevision"]=revision.clone();
                 draft["conflictReview"]=json!(false);
-                db::upsert(&db,"drafts",id,project_id,&draft)?;
+                db::upsert(&tx,"drafts",id,project_id,&draft)?;
+                tx.commit().map_err(|e|e.to_string())?;
             }
             if input["reviewedRevision"].is_null() {
                 crate::memory_upload::allow_reviewed(&db,project_id,&draft,&input)?;

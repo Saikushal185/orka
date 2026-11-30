@@ -220,14 +220,19 @@ pub fn refresh(draft: &mut Value, requests: &[Value], pulled: bool) -> bool {
     changed
 }
 
-pub fn allow_reviewed(db: &Connection, project: &str, draft: &Value, input: &Value) -> Result<()> {
+pub fn allow_reviewed(
+    db: &Connection,
+    project: &str,
+    draft: &Value,
+    input: &Value,
+) -> Result<bool> {
     if !learned(&draft["resource"]) {
-        return Ok(());
+        return Ok(false);
     }
     let resource = crate::context_sharing::publication_resource(db, project, &draft["resource"])?;
     let holds = unsettled(db, project, &resource)?;
     if holds.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     if holds.iter().any(|h| h["status"] == "pending") {
         return Err("An earlier memory suggestion is awaiting a decision.".into());
@@ -265,7 +270,7 @@ pub fn allow_reviewed(db: &Connection, project: &str, draft: &Value, input: &Val
         )
         .map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A definitive HTTP failure can arrive after capture already archived the request.

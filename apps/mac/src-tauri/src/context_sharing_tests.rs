@@ -1065,7 +1065,23 @@ fn late_memory_receipt_settles_its_own_request_after_a_b_a_content_reuse() {
             reviewed.clone()
         ))
         .is_err());
+    // An interrupted save must leave the predecessor held even when updating
+    // this newer generation and its archived predecessor touches the same row.
     reviewed["reviewedRevision"] = preview["baseRevision"].clone();
+    f.db.execute_batch("CREATE TRIGGER interrupt_review BEFORE UPDATE ON drafts WHEN json_extract(NEW.value,'$.baseRevision')=7 BEGIN SELECT RAISE(ABORT,'interrupted review'); END").unwrap();
+    assert!(runtime
+        .block_on(governance::governance_command(
+            "submit-draft".into(),
+            reviewed.clone()
+        ))
+        .is_err());
+    assert_eq!(
+        crate::memory_upload::unsettled(&f.db, project, &original["value"]["resource"]).unwrap()[0]
+            ["status"],
+        "checked"
+    );
+    f.db.execute_batch("DROP TRIGGER interrupt_review").unwrap();
+
     let result = runtime
         .block_on(governance::governance_command(
             "submit-draft".into(),
