@@ -212,7 +212,7 @@ for (const action of ["keep", "retry"] as const) {
   test(`oversized memory review can ${action} the exact queued snapshot`, async ({
     page,
   }) => {
-    await syncAttentionFixture(page, { memoryUploadReview: true });
+    await syncAttentionFixture(page, { memoryUploadReview: "held" });
     await page.goto("/");
     await page.locator(".workspace-header .sync-status").click();
     const row = page.getByRole("group", {

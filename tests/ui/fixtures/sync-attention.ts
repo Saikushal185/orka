@@ -19,7 +19,7 @@ export async function syncAttentionFixture(
   page: Page,
   options: {
     planUploadReview?: boolean;
-    memoryUploadReview?: boolean;
+    memoryUploadReview?: "legacy" | "held";
     sessionRecovery?: boolean;
     queuedPlanContent?: string;
     planUnavailable?: "deleted" | "missing";
@@ -319,8 +319,11 @@ export async function syncAttentionFixture(
             resourceId: memory.resourceId,
             title: memory.title,
             kind: memory.kind,
-            reviewable: true,
-            error: "503: Memory consolidation pending: jev_context_limit",
+            reviewable: options.memoryUploadReview === "held",
+            error:
+              options.memoryUploadReview === "held"
+                ? "409: This memory exceeds the service's consolidation limit. Review the queued snapshot."
+                : "503: Memory consolidation pending: jev_context_limit",
           },
         ],
       });
