@@ -180,6 +180,8 @@ async fn verify_memory_sync() {
     );
 
     // A preceding desktop can leave the exact legacy 503 in the persisted queue.
+    // Start this independent legacy-server case at the first queued item.
+    db::set(&db, "syncUploadCursor:project", &json!(0)).unwrap();
     indexer::queue(&db, "project", "/v2/sync/push", &old).unwrap();
     indexer::queue(&db, "project", "/v2/sync/push", &independent).unwrap();
     drain(db, project.clone(), owner.clone()).await;
