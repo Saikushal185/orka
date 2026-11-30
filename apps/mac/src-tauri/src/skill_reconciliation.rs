@@ -14,7 +14,7 @@ use std::{
 pub(crate) const LOCAL_EDITS: &str =
     "Local skill edits preserved; resolve them before applying the shared update";
 
-const SKILL_DECISION_VERSION: u64 = 3;
+const SKILL_DECISION_VERSION: u64 = 4;
 
 type Copy<'a> = (&'a PathBuf, Value);
 
@@ -119,6 +119,128 @@ fn fingerprint(base: Option<&Value>, shared: &Value, guards: &BTreeMap<String, S
     )
 }
 
+fn retained_id(project: &str, resource: &str, fingerprint: &str) -> String {
+    let key = json!(["retained_skill", project, resource, fingerprint]).to_string();
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, key.as_bytes()).to_string()
+}
+
+pub(crate) fn record_score(record: &mut Value, score: u8, reason: &str, revision: &Value) {
+    record["evidenceScore"] = json!(score);
+    record["evidenceReason"] = json!(reason);
+    record["evidenceRevision"] = revision.clone();
+}
+
+pub(crate) fn clear_score(binding: &mut Value) {
+    if let Some(fields) = binding.as_object_mut() {
+        for field in ["evidenceScore", "evidenceReason", "evidenceRevision"] {
+            fields.remove(field);
+        }
+    }
+}
+
+// Revisit the exact active hold before trying to compute another merge. A
+// publisher can already have accepted the saved combination while this Mac
+// was offline. Require the current accepted head and the original live guards.
+pub(crate) fn accepted_hold(
+    db: &Connection,
+    project: &Value,
+    shared: &Value,
+    binding: &Value,
+    copies: &[Copy<'_>],
+) -> Result<bool> {
+    if binding["installationState"] != "retained"
+        || !binding["keptLocalSkill"].is_null()
+        || shared["access"]["mode"] != "publish"
+        || project["sharing"]["skill"] != true
+        || shared["deleted"] == true
+    {
+        return Ok(false);
+    }
+    let Some(base) = installed_base(binding, shared) else {
+        return Ok(false);
+    };
+    let Some(previous) = binding["skillReviewFingerprint"].as_str() else {
+        return Ok(false);
+    };
+    let project = project["id"].as_str().ok_or("Missing project")?;
+    let id = shared["resourceId"].as_str().ok_or("Missing skill")?;
+    let hold = retained_id(project, id, previous);
+    // On-disk historical manifests alone cannot authorize an install. Look up
+    // the scope's accepted resource in the same read as the private record.
+    let records = db::rows(
+        db,
+        "SELECT d.value FROM drafts d JOIN resources r ON r.project=d.project AND r.id=?3
+         WHERE d.id=?1 AND d.project=?2 AND json_extract(d.value,'$.status')='retained'
+           AND r.value=?4",
+        &[&hold, &project, &id, &shared.to_string()],
+    )?;
+    let Some(record) = records.first() else {
+        return Ok(false);
+    };
+    let mut at_hold = record["resource"].clone();
+    if !at_hold["revision"]
+        .as_u64()
+        .zip(shared["revision"].as_u64())
+        .is_some_and(|(previous, current)| previous < current)
+        || record["candidateFiles"] != shared["files"]
+        || !record["candidateFiles"].is_array()
+        || record["baseFiles"] != base["files"]
+        || [
+            "projectId",
+            "resourceId",
+            "kind",
+            "source",
+            "sourceId",
+            "logicalPath",
+            "contextSources",
+        ]
+        .into_iter()
+        .any(|key| at_hold[key] != shared[key])
+    {
+        return Ok(false);
+    }
+    at_hold["files"] = record["sharedFiles"].clone();
+    Ok(fingerprint(Some(base), &at_hold, &snapshot(copies)) == previous)
+}
+
+// Publish the evidence transition together with the successful install. A
+// stale ACK or a file write failure cannot leave a settled private record.
+pub(crate) fn save_installed(
+    db: &Connection,
+    project: &str,
+    id: &str,
+    binding: &Value,
+    previous: &Value,
+) -> Result<()> {
+    let tx = db
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let active = indexer::binding(&tx, id)?;
+    let expected = indexer::manifest_hash(&binding["base"]["files"]);
+    if binding["guards"] != json!([expected, expected])
+        || active["installationState"] != "retained"
+        || active["skillReviewFingerprint"] != previous["skillReviewFingerprint"]
+        || !active["keptLocalSkill"].is_null()
+        || crate::attention::blocked(&tx, project, id, &active)?
+        || governance::resource(&tx, id)? != binding["base"]
+    {
+        return Ok(());
+    }
+    let fp = previous["skillReviewFingerprint"]
+        .as_str()
+        .ok_or("Missing skill hold")?;
+    let updated = tx.execute(
+        "UPDATE drafts SET value=json_set(value,'$.evidenceScore',2,'$.evidenceReason',?3,'$.evidenceRevision',?4)
+         WHERE id=?1 AND project=?2 AND json_extract(value,'$.status')='retained'",
+        params![retained_id(project, id, fp), project, binding["evidenceReason"].as_str(), binding["evidenceRevision"].as_i64()],
+    ).map_err(|error| error.to_string())?;
+    if updated != 1 {
+        return Ok(());
+    }
+    db::upsert(&tx, "bindings", id, project, binding)?;
+    tx.commit().map_err(|error| error.to_string())
+}
+
 fn path_guards(paths: &Value, guards: &[String]) -> Result<BTreeMap<String, String>> {
     let paths = paths.as_array().ok_or("Missing skill paths")?;
     let empty = indexer::manifest_hash(&json!([]));
@@ -164,6 +286,7 @@ pub(crate) fn keep(
     binding["keptLocalSkill"] = decision(shared, &guards);
     binding["skillReviewFingerprint"] = Value::Null;
     binding["installationState"] = json!("kept_local");
+    clear_score(&mut binding);
     binding["availableRevision"] = shared["revision"].clone();
     let tx = db
         .unchecked_transaction()
@@ -254,7 +377,7 @@ pub(crate) fn detach_retained(db: &Connection, project: &str, resource: &str) ->
             record["resource"]["files"] = first["files"].clone();
             record["mirrors"] = json!(mirrors);
             let fields = record.as_object_mut().ok_or("Invalid retained skill")?;
-            for key in ["baseFiles","sharedFiles","candidateFiles"] {fields.remove(key);}
+            for key in ["baseFiles","sharedFiles","candidateFiles","evidenceScore","evidenceReason","evidenceRevision"] {fields.remove(key);}
             db::upsert(db,"drafts",&id,project,&record)?;
         } else {
             db.execute("DELETE FROM drafts WHERE id=? AND project=?", params![id,project]).map_err(|e| e.to_string())?;
@@ -473,21 +596,29 @@ pub(crate) fn reconcile(
         // Reuse the local draft store for an immutable record of the exact
         // inputs (and any clean text candidate). The private record is never
         // eligible for sync or installation.
-        let key = json!(["retained_skill", project_id, id, fingerprint]).to_string();
-        let draft_id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, key.as_bytes()).to_string();
+        let draft_id = retained_id(project_id, id, &fingerprint);
         let mut resource = shared.clone();
         if let Some(files) = &candidate {
             resource["files"] = files.clone();
         }
-        let record = json!({
+        let mut record = json!({
             "id":draft_id, "projectId":project_id, "status":"retained", "createdAt":db::now(),
             "baseRevision":shared["revision"], "resource":resource, "candidateFiles":candidate,
             "baseFiles":base_files, "sharedFiles":shared["files"],
             "mirrors":copies.iter().map(|(path, files)| json!({"path":path,"files":files})).collect::<Vec<_>>(),
         });
+        let (score, reason) = if candidate.is_some() {
+            (1, "unverified_combination")
+        } else {
+            (0, "conflicting_versions")
+        };
+        record_score(binding, score, reason, &shared["revision"]);
+        record_score(&mut record, score, reason, &shared["revision"]);
         tx.execute(
-            "INSERT OR IGNORE INTO drafts VALUES(?1,?2,?3)",
-            params![draft_id, project_id, record.to_string()],
+            "INSERT INTO drafts VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE
+             SET value=json_set(drafts.value,'$.evidenceScore',?4,'$.evidenceReason',?5,'$.evidenceRevision',?6)
+             WHERE drafts.project=excluded.project AND json_extract(drafts.value,'$.status')='retained'",
+            params![draft_id, project_id, record.to_string(),score,reason,shared["revision"].as_i64()],
         )
         .map_err(|e| e.to_string())?;
         retire_candidates(&tx, project_id, id, None)?;
@@ -538,6 +669,7 @@ pub(crate) fn reconcile(
     };
     retire_candidates(&tx, project_id, id, retained.as_deref())?;
     binding["installationState"] = json!("locally_modified");
+    clear_score(binding);
     binding["availableRevision"] = shared["revision"].clone();
     binding["skillReviewFingerprint"] = json!(fingerprint);
     binding["skillDecisionVersion"] = json!(SKILL_DECISION_VERSION);
@@ -627,6 +759,7 @@ pub(crate) fn queue_verified(db: &Connection, project: &Value) -> Result<()> {
             continue;
         }
         binding["installationState"] = json!("queued");
+        record_score(&mut binding, 2, "verified_merge", &current["revision"]);
         binding["skillReviewFingerprint"] = Value::Null;
         db::upsert(&tx, "bindings", resource_id, project_id, &binding)?;
         clear_review_errors(&tx, &source, &current)?;
@@ -680,8 +813,9 @@ pub(crate) fn release_stale(db: &Connection, queued: &Value, error: &str) -> Res
         params![id, project],
     )
     .map_err(|error| error.to_string())?;
-    tx.execute("UPDATE bindings SET value=json_set(value,'$.installationState','locally_modified',
-        '$.skillReviewFingerprint',(SELECT json_extract(value,'$.skillReviewFingerprint') FROM drafts WHERE id=?1))
+    tx.execute("UPDATE bindings SET value=json_remove(json_set(value,'$.installationState','locally_modified',
+        '$.skillReviewFingerprint',(SELECT json_extract(value,'$.skillReviewFingerprint') FROM drafts WHERE id=?1)),
+        '$.evidenceScore','$.evidenceReason','$.evidenceRevision')
         WHERE id=?2 AND project=?3 AND json_extract(value,'$.installationState')='queued'",
         params![draft, resource, project]).map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())?;

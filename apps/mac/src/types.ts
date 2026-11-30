@@ -6,6 +6,7 @@ import type {
 } from "@portable/protocol";
 import type {
   ReviewRequest,
+  MemoryEvidence,
   EffectiveAccess,
   RolePolicies,
 } from "@portable/protocol";
@@ -87,7 +88,9 @@ export interface Project {
   /** This Mac's workspace attachment was removed. */
   hidden?: boolean | null;
 }
-export interface Binding {
+export type ChangeEvidence = MemoryEvidence;
+export interface Binding extends ChangeEvidence {
+  evidenceRevision?: number;
   resourceId?: string;
   projectId?: string;
   base?: WorkspaceResource;

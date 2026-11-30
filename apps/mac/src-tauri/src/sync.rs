@@ -1267,16 +1267,48 @@ fn automatic_skill_binding(
     let empty = indexer::manifest_hash(&json!([]));
     let base = indexer::manifest_hash(&binding["base"]["files"]);
     let incoming = indexer::manifest_hash(&resource["files"]);
-    if guards
-        .iter()
-        .any(|hash| hash != &empty && hash != &base && hash != &incoming)
+    let prior_hold = binding["installationState"] == "retained";
+    let tracked = prior_hold || binding["evidenceReason"] == "verified_merge";
+    let eligible = project["sharing"]["skill"] == true
+        && resource["access"]["mode"] == "publish"
+        && resource["deleted"] != true
+        && binding["keptLocalSkill"].is_null();
+    if prior_hold && eligible {
+        let id = resource["resourceId"].as_str().ok_or("Missing skill")?;
+        let project_id = project["id"].as_str().ok_or("Missing project")?;
+        if crate::attention::blocked(db, project_id, id, &binding)?
+            || crate::governance::resource(db, id)? != *resource
+        {
+            return Ok(None);
+        }
+    }
+    let accepted =
+        crate::skill_reconciliation::accepted_hold(db, project, resource, &binding, &copies)?;
+    let mut proven = accepted || guards.contains(&incoming);
+    if !accepted
+        && guards
+            .iter()
+            .any(|hash| hash != &empty && hash != &base && hash != &incoming)
     {
         use crate::skill_reconciliation::{reconcile, Outcome};
         match reconcile(db, project, resource, &mut binding, &copies)? {
-            Outcome::Install => {}
+            Outcome::Install => proven = true,
             Outcome::Queued | Outcome::Retained => return Ok(None),
             Outcome::Review => return Err(crate::skill_reconciliation::LOCAL_EDITS.into()),
         }
+    }
+    if prior_hold && eligible && !proven {
+        return Ok(None);
+    }
+    if tracked && eligible && proven {
+        let reason = if accepted {
+            "accepted_candidate"
+        } else {
+            "accepted_revision"
+        };
+        crate::skill_reconciliation::record_score(&mut binding, 2, reason, &resource["revision"]);
+    } else if binding["evidenceRevision"] != resource["revision"] || tracked {
+        crate::skill_reconciliation::clear_score(&mut binding);
     }
     binding["reviewedRevision"] = resource["revision"].clone();
     binding["guards"] = json!(guards);
@@ -1520,8 +1552,10 @@ fn materialize_install(
         )?
         .iter()
         .enumerate()
-        .any(|(i, h)| h != b["guards"][i].as_str().unwrap_or(expected) && h != &base)
-        {
+        .any(|(i, h)| {
+            h != b["guards"][i].as_str().unwrap_or(expected)
+                && (h != &base || original_binding["installationState"] == "retained")
+        }) {
             return Err("Files changed during sync; incoming version staged".into());
         }
     }
@@ -1724,7 +1758,14 @@ fn materialize_install(
         kind,
         Path::new(project["path"].as_str().ok_or("Connect a folder")?)
     )?);
-    db::upsert(db, "bindings", id, project_id, &b)?;
+    if kind == "skill"
+        && b["evidenceScore"] == 2
+        && original_binding["installationState"] == "retained"
+    {
+        crate::skill_reconciliation::save_installed(db, project_id, id, &b, &original_binding)?;
+    } else {
+        db::upsert(db, "bindings", id, project_id, &b)?;
+    }
     if kind == "session" && resource["source"] == "codex" {
         if let Some(native_id) = b["nativeId"].as_str() {
             crate::codex_import::finish(db, native_id)?;

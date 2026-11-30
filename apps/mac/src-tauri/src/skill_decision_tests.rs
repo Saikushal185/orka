@@ -42,6 +42,10 @@ fn skill_decision_queues_once_and_installs_only_after_exact_receipt() {
     );
     assert!(f.outbox().is_empty());
     crate::skill_reconciliation::queue_verified(&f.db, &f.project).unwrap();
+    let queued = indexer::binding(&f.db, &id).unwrap();
+    assert_eq!(queued["evidenceScore"], 2);
+    assert_eq!(queued["evidenceReason"], "verified_merge");
+    assert_eq!(queued["evidenceRevision"], shared["revision"]);
     let row = db::rows(
         &f.db,
         "SELECT json_object('id',id,'project',project,'path',path,'value',json(value)) FROM outbox",
@@ -490,6 +494,8 @@ fn skill_decision_recovers_definitive_stale_rejection_without_replacing_transpor
         "409: Resource changed; refresh and review the exact version again"
     )
     .unwrap());
+    let binding = indexer::binding(&f.db, shared["resourceId"].as_str().unwrap()).unwrap();
+    assert!(binding["evidenceScore"].is_null());
     assert!(f.outbox().is_empty());
     crate::skill_reconciliation::queue_verified(&f.db, &f.project).unwrap();
     assert!(f.outbox().is_empty());
@@ -648,6 +654,12 @@ fn skill_decision_retains_competing_versions_and_reconsiders_a_new_revision() {
     assert_eq!(status(&prior), "dismissed");
     assert_eq!(status("proposal"), "proposed");
     let archived = &rows[0];
+    let binding = indexer::binding(&f.db, &id).unwrap();
+    for record in [&binding, archived] {
+        assert_eq!(record["evidenceScore"], 0);
+        assert_eq!(record["evidenceReason"], "conflicting_versions");
+        assert_eq!(record["evidenceRevision"], 2);
+    }
     assert_eq!(
         db::blob_read(archived["baseFiles"][0]["hash"].as_str().unwrap()).unwrap(),
         b"Read notes."
@@ -677,8 +689,113 @@ fn skill_decision_retains_competing_versions_and_reconsiders_a_new_revision() {
     shared["files"] = archived["mirrors"][1]["files"].clone();
     persist(&f, &shared);
     sync::materialize(&f.db, &f.project, &shared).unwrap();
+    assert_eq!(
+        indexer::binding(&f.db, &id).unwrap()["installationState"],
+        "retained"
+    );
+    assert_eq!(fs::read(&a).unwrap(), b"Read notes.");
+    f.db.execute(
+        "UPDATE drafts SET value=json_set(value,'$.status','dismissed') WHERE id='proposal'",
+        [],
+    )
+    .unwrap();
+    sync::materialize(&f.db, &f.project, &shared).unwrap();
+    let binding = indexer::binding(&f.db, &id).unwrap();
+    assert_eq!(binding["evidenceScore"], 2);
+    assert_eq!(binding["evidenceReason"], "accepted_revision");
+    assert_eq!(binding["evidenceRevision"], 3);
     assert_eq!(fs::read(&a).unwrap(), b"Delete notes.");
     assert_eq!(indexer::binding(&f.db, &id).unwrap()["base"]["revision"], 3);
+    assert!(f.outbox().is_empty());
+}
+
+#[test]
+fn skill_decision_searches_private_candidate_against_the_exact_live_head() {
+    let (f, current, a, b) = setup(
+        "Heading A.\n\nEnding B.\n",
+        "Accepted A.\n\nEnding B.\n",
+        "Heading A.\n\nLocal B.\n",
+        "publish",
+    );
+    let id = current["resourceId"].as_str().unwrap();
+    sync::materialize(&f.db, &f.project, &current).unwrap();
+    let retained = || {
+        db::rows(
+            &f.db,
+            "SELECT value FROM drafts WHERE json_extract(value,'$.status')='retained'",
+            &[],
+        )
+        .unwrap()
+        .remove(0)
+    };
+    let archive = retained();
+    let binding = indexer::binding(&f.db, id).unwrap();
+    let dirs = [
+        a.parent().unwrap().to_path_buf(),
+        b.parent().unwrap().to_path_buf(),
+    ];
+    let mirrors = || {
+        dirs.iter()
+            .map(|dir| (dir, json!(crate::packages::directory(dir).unwrap())))
+            .collect::<Vec<_>>()
+    };
+    let matches = |head| {
+        crate::skill_reconciliation::accepted_hold(&f.db, &f.project, head, &binding, &mirrors())
+            .unwrap()
+    };
+    assert_eq!(archive["evidenceScore"], 1);
+    assert_eq!(binding["evidenceScore"], 1);
+    assert_eq!(binding["evidenceReason"], "unverified_combination");
+    let mut published = current.clone();
+    published["revision"] = json!(3);
+    published["files"] = archive["candidateFiles"].clone();
+    assert!(!matches(&published));
+    let mut unrelated = published.clone();
+    unrelated["resourceId"] = json!(uuid::Uuid::new_v4());
+    persist(&f, &unrelated);
+    assert!(!matches(&published));
+    assert!(!matches(&unrelated));
+
+    // The Mac already pulled an exact accepted head. The lookup runs with no
+    // publisher online and never uses a matching but superseded head.
+    persist(&f, &published);
+    assert!(matches(&published));
+    let mut newer = current.clone();
+    newer["revision"] = json!(4);
+    persist(&f, &newer);
+    assert!(!matches(&published));
+    sync::materialize(&f.db, &f.project, &published).unwrap();
+    assert_eq!(indexer::binding(&f.db, id).unwrap()["evidenceScore"], 1);
+    let mut moved = published.clone();
+    moved["sourceId"] = json!(uuid::Uuid::new_v4());
+    persist(&f, &moved);
+    assert!(!matches(&moved));
+    let mut revoked = published.clone();
+    revoked["access"]["mode"] = json!("read");
+    persist(&f, &revoked);
+    assert!(!matches(&revoked));
+    persist(&f, &published);
+    fs::write(&b, "Another local edit.").unwrap();
+    assert!(!matches(&published));
+    fs::remove_dir_all(b.parent().unwrap()).unwrap();
+    sync::materialize(&f.db, &f.project, &published).unwrap();
+    assert_eq!(
+        indexer::binding(&f.db, id).unwrap()["installationState"],
+        "retained"
+    );
+    fs::create_dir_all(b.parent().unwrap()).unwrap();
+    fs::write(&b, "Heading A.\n\nLocal B.\n").unwrap();
+    assert!(matches(&published));
+    for _ in 0..2 {
+        sync::materialize(&f.db, &f.project, &published).unwrap();
+    }
+    for record in [indexer::binding(&f.db, id).unwrap(), retained()] {
+        assert_eq!(record["evidenceScore"], 2);
+        assert_eq!(record["evidenceReason"], "accepted_candidate");
+        assert_eq!(record["evidenceRevision"], 3);
+    }
+    assert_eq!(fs::read(&a).unwrap(), b"Accepted A.\n\nLocal B.\n");
+    assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
     assert!(f.outbox().is_empty());
 }
 
