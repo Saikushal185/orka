@@ -5,11 +5,13 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "./button.js";
 import { IconButton } from "./icon-button.js";
 import { Overlay } from "./overlay.js";
+import { ResourceContent } from "./resource-content.js";
 import { FileReview } from "./file-review.js";
 import type { FileManifestEntry } from "./diff-model.js";
 import { handleReviewTab } from "./review-focus.js";
 
 interface UploadPreview {
+  kind?: "memory" | "plan";
   previewToken: string;
   title: string;
   revision: number;
@@ -82,18 +84,24 @@ export function QueuedUploadReview({
     };
   }, [attempt, accountId, serviceOrigin, projectId, resourceId, uploadId]);
   useProductView(preview ? "upload_review_viewed" : undefined, resourceId);
-  const submit = async () => {
+  const submit = async (keep = false) => {
     if (submitting.current || !preview || stale || parentBusy) return;
     submitting.current = true;
     setBusy(true);
     setError("");
     try {
       await invoke("resource_command", {
-        action: "retry-upload",
+        action: keep ? "keep-upload-local" : "retry-upload",
         input: { ...input, previewToken: preview.previewToken },
       });
       if (!mounted.current || !current.current) return;
-      onNotice("Reviewed plan update queued");
+      onNotice(
+        keep
+          ? "Memory snapshot saved as a private draft"
+          : preview.kind === "memory"
+            ? "Reviewed memory upload queued"
+            : "Reviewed plan update queued",
+      );
       await onRefresh();
       if (mounted.current) onClose();
     } catch (failure: unknown) {
@@ -132,16 +140,18 @@ export function QueuedUploadReview({
       <header className="review-header">
         <div className="review-heading">
           <h2>Review queued upload</h2>
-          <div className="review-versions" aria-label="Compared versions">
-            <span className="version-pill">
-              {preview
-                ? `Shared version ${preview.revision}`
-                : "Shared version"}
-            </span>
-            <span aria-hidden="true">to</span>
-            <span className="sr-only">compared with</span>
-            <span className="version-pill">Queued snapshot</span>
-          </div>
+          {preview?.kind !== "memory" && (
+            <div className="review-versions" aria-label="Compared versions">
+              <span className="version-pill">
+                {preview
+                  ? `Shared version ${preview.revision}`
+                  : "Shared version"}
+              </span>
+              <span aria-hidden="true">to</span>
+              <span className="sr-only">compared with</span>
+              <span className="version-pill">Queued snapshot</span>
+            </div>
+          )}
         </div>
         <IconButton
           icon={XIcon}
@@ -162,18 +172,27 @@ export function QueuedUploadReview({
         ) : (
           <>
             {error && <p role="alert">{error}</p>}
-            {loading && (
-              <p role="status">Loading the current shared version…</p>
-            )}
+            {loading && <p role="status">Loading the upload review…</p>}
             {preview && (
               <>
                 <p>{preview.note}</p>
-                <FileReview
-                  before={preview.before}
-                  files={preview.files}
-                  beforeManifest={preview.beforeManifest}
-                  afterManifest={preview.afterManifest}
-                />
+                {preview.kind === "memory" ? (
+                  Object.entries(preview.files).map(([path, content]) => (
+                    <ResourceContent
+                      key={path}
+                      inspection={{ content, previous: null, paths: null }}
+                      changes={false}
+                      markdown={false}
+                    />
+                  ))
+                ) : (
+                  <FileReview
+                    before={preview.before}
+                    files={preview.files}
+                    beforeManifest={preview.beforeManifest}
+                    afterManifest={preview.afterManifest}
+                  />
+                )}
               </>
             )}
           </>
@@ -191,12 +210,25 @@ export function QueuedUploadReview({
         <Button variant="tertiary" disabled={busy} onClick={onClose}>
           Cancel
         </Button>
+        {preview?.kind === "memory" && (
+          <Button
+            variant="secondary"
+            disabled={busy || parentBusy || stale}
+            onClick={() => void submit(true)}
+          >
+            Keep as private draft
+          </Button>
+        )}
         <Button
           disabled={busy || parentBusy || loading || !preview || stale}
           aria-busy={busy}
           onClick={() => void submit()}
         >
-          {busy ? "Queuing update…" : "Queue reviewed update"}
+          {busy
+            ? "Saving…"
+            : preview?.kind === "memory"
+              ? "Retry after upgrade"
+              : "Queue reviewed update"}
         </Button>
       </footer>
     </Overlay>

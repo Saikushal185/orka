@@ -415,14 +415,19 @@ async fn command_bound(
         "preview_share" => preview(&db, &project, input),
         "share_selected" => {
             let receipt = queue(&db, &project, input)?;
-            if receipt["status"] != "queued" && !awaiting_owner(&receipt) {
+            if receipt["status"] != "queued" {
                 return Ok(public_receipt(&receipt));
             }
             let id = receipt["requestId"]
                 .as_str()
                 .ok_or("Missing share request")?;
-            let queued = db::rows(&db,"SELECT json_object('id',id,'project',project,'path',path,'value',json(value)) FROM outbox WHERE id=?",&[&id])?.into_iter().next().ok_or("Queued share unavailable")?;
+            let queued = db::rows(&db,"SELECT json_object('id',id,'project',project,'path',path,'value',json(value),'error',error) FROM outbox WHERE id=?",&[&id])?.into_iter().next().ok_or("Queued share unavailable")?;
             let owner = input["accountId"].as_str().ok_or("Sign in required")?;
+            if crate::memory_upload_review::held(&queued) {
+                return Ok(
+                    json!({"requestId":id,"status":"queued","error":queued["error"],"automaticSharingChanged":false}),
+                );
+            }
             let attempt = send(&db, owner, &queued).await;
             match attempt {
                 Ok(result) => {
@@ -435,6 +440,13 @@ async fn command_bound(
                     )?))
                 }
                 Err(error) => {
+                    let error = if error == crate::memory_upload_review::CONTEXT_LIMIT
+                        && crate::memory_upload_review::learned(QUEUE_PATH, &queued["value"]["resource"])
+                    {
+                        crate::memory_upload_review::LOCAL_REVIEW.to_owned()
+                    } else {
+                        error
+                    };
                     db.execute("UPDATE outbox SET error=? WHERE id=?", params![error, id])
                         .map_err(|e| e.to_string())?;
                     Ok(

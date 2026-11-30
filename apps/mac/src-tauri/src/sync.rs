@@ -1759,11 +1759,11 @@ impl Summary {
             db,
             &format!(
                 "SELECT json_object('pending',(SELECT count(*) FROM outbox WHERE project=p.id),\
-                 'issues',(SELECT count(*) FROM outbox WHERE project=p.id AND error IS NOT NULL)+(SELECT count(*) FROM conflicts WHERE project=p.id)+(SELECT count(*) FROM errors WHERE source=p.id OR substr(source,1,length(p.id)+1)=p.id||':' OR source IN (SELECT id FROM resources WHERE project=p.id)))\
+                 'issues',(SELECT count(*) FROM outbox WHERE project=p.id AND error IS NOT NULL AND error<>?1)+(SELECT count(*) FROM conflicts WHERE project=p.id)+(SELECT count(*) FROM errors WHERE source=p.id OR substr(source,1,length(p.id)+1)=p.id||':' OR source IN (SELECT id FROM resources WHERE project=p.id)))\
                  FROM projects p WHERE {} AND json_extract(p.value,'$.removedAt') IS NULL AND CASE WHEN json_type(p.value,'$.sources')='array' THEN EXISTS(SELECT 1 FROM json_each(p.value,'$.sources') WHERE json_extract(json_each.value,'$.removedAt') IS NULL AND coalesce(json_extract(json_each.value,'$.path'),'')<>'') ELSE coalesce(json_extract(p.value,'$.path'),'')<>'' END",
                 crate::projects::ACTIVE
             ),
-            &[],
+            &[&crate::selective_sharing::OWNER_DECISION_PENDING],
         )?;
         let pending = projects
             .iter()
@@ -2705,13 +2705,19 @@ impl<'a> SyncPass<'a> {
         }
         let blocked_projects = &mut self.blocked;
         let mut outbox = ProjectOutbox::open(db, project)?;
-        let queued = outbox.eligible(db, p)?;
+        let mut queued = outbox.eligible(db, p)?;
+        let mut memory_decisions = None;
+        let origin = db::get(db, "config")?["apiUrl"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        crate::memory_upload_review::refresh_waiting(db, owner, p, &mut queued).await?;
         deferred.extend(
             queued
                 .iter()
                 .filter(|q| {
                     let error = q["error"].as_str().unwrap_or("");
-                    defer_upload(q, error)
+                    !crate::memory_upload_review::held(q) && defer_upload(q, error)
                 })
                 .map(|q| q["id"].clone()),
         );
@@ -2808,10 +2814,22 @@ impl<'a> SyncPass<'a> {
                         .await?;
                     }
                 }
+                if q["memoryDecisionStatus"].is_string() {
+                    return crate::memory_upload_review::replay(db, owner, &origin, &q)
+                        .await
+                        .map(Some);
+                }
                 if q["path"] == crate::selective_sharing::QUEUE_PATH {
                     return crate::selective_sharing::send(db, owner, &q)
                         .await
                         .map(Some);
+                }
+                if crate::memory_upload_review::learned(
+                    q["path"].as_str().unwrap_or(""),
+                    &input["resource"],
+                ) && memory_decisions.is_none()
+                {
+                    memory_decisions = Some(crate::memory_upload_review::supports(owner, &origin).await?);
                 }
                 if q["path"] == crate::context_sharing::QUEUE_PATH
                     || q["path"] == crate::global_skills::IMPORT_PATH
@@ -2833,7 +2851,20 @@ impl<'a> SyncPass<'a> {
                 if q["path"] == crate::global_skills::IMPORT_PATH
                     || q["path"] == crate::context_sharing::QUEUE_PATH
                 {
-                    return crate::context_sharing::share(db, owner, &q).await.map(Some);
+                    return crate::context_sharing::share(
+                        db,
+                        owner,
+                        &origin,
+                        &q,
+                        memory_decisions == Some(true),
+                    )
+                    .await
+                    .map(Some);
+                }
+                if q["path"] == "/v2/sync/push" && memory_decisions == Some(true) {
+                    return crate::memory_upload_review::push(owner, &origin, &input, true)
+                        .await
+                        .map(Some);
                 }
                 api_as(
                     owner,
@@ -2845,16 +2876,23 @@ impl<'a> SyncPass<'a> {
                 .map(Some)
             }
             .await;
+            if let (Ok(Some(receipt)), Some(status)) = (&result, q["memoryDecisionStatus"].as_str())
+            {
+                crate::memory_upload_review::check_terminal(&q, receipt, status)?;
+            }
             match result {
+                Ok(Some(receipt))
+                    if receipt["status"] == "approval_required"
+                        && q["path"] != crate::selective_sharing::QUEUE_PATH =>
+                {
+                    crate::memory_upload_review::record_pending(db, &q, &receipt)?;
+                    deferred.remove(&q["id"]);
+                }
                 Ok(Some(receipt)) if q["path"] == crate::selective_sharing::QUEUE_PATH => {
                     let tx = db.transaction().map_err(|e| e.to_string())?;
-                    let waiting = crate::selective_sharing::complete(&tx, &q, &receipt)?;
+                    crate::selective_sharing::complete(&tx, &q, &receipt)?;
                     tx.commit().map_err(|e| e.to_string())?;
-                    if waiting {
-                        deferred.insert(q["id"].clone());
-                    } else {
-                        deferred.remove(&q["id"]);
-                    }
+                    deferred.remove(&q["id"]);
                 }
                 Ok(receipt) => {
                     let tx = db.transaction().map_err(|e| e.to_string())?;
@@ -2864,6 +2902,7 @@ impl<'a> SyncPass<'a> {
                         {
                             crate::context_sharing::complete(&tx, &q, &receipt)?;
                         } else {
+                            crate::context_sharing::memory_outcome(&q, &receipt)?;
                             apply_event(&tx, &receipt["event"])?;
                         }
                         acknowledge_session(
@@ -2881,6 +2920,26 @@ impl<'a> SyncPass<'a> {
                     deferred.remove(&q["id"]);
                 }
                 Err(error) => {
+                    if q["memoryDecisionStatus"].is_string() {
+                        // The request was already committed. Preserve the review identity on
+                        // network or access failure, including if the service was downgraded.
+                        if service_error(&error) {
+                            return Err(error);
+                        }
+                        outbox.advance(db, &q["sequence"])?;
+                        continue;
+                    }
+                    if error == crate::memory_upload_review::CONTEXT_LIMIT
+                        && crate::memory_upload_review::learned(
+                            q["path"].as_str().unwrap_or(""),
+                            &input["resource"],
+                        )
+                    {
+                        outbox.fail(db, &q, crate::memory_upload_review::LOCAL_REVIEW)?;
+                        deferred.remove(&q["id"]);
+                        outbox.advance(db, &q["sequence"])?;
+                        continue;
+                    }
                     if q["path"] == "/v2/sessions/copy"
                         && error == "409: Cached session revision unavailable"
                         && api_as(owner, "GET", "/v2/projects/capabilities", None).await?
@@ -3609,7 +3668,7 @@ impl<'p> ProjectOutbox<'p> {
     /// Queued rows that may be sent now, oldest first.
     fn queued(&self, db: &rusqlite::Connection) -> Result<Vec<Value>> {
         let source = crate::sources::OUTBOX_SOURCE;
-        db::rows(db, &format!("SELECT json_object('sequence',o.rowid,'id',o.id,'project',o.project,'path',o.path,'value',json(o.value),'error',o.error,'sourceId',{source}) FROM outbox o WHERE o.project=? AND (EXISTS(SELECT 1 FROM meta WHERE key='sessionOutboxRedaction:'||o.id) OR o.error IS NULL OR o.error NOT GLOB '4[0-9][0-9]:*' OR substr(o.error,1,3) IN ('401','408','429')) ORDER BY o.rowid"), &[&self.project])
+        db::rows(db, &format!("SELECT json_object('sequence',o.rowid,'id',o.id,'project',o.project,'path',o.path,'value',json(o.value),'error',o.error,'sourceId',{source}) FROM outbox o WHERE o.project=? AND (EXISTS(SELECT 1 FROM meta WHERE key='sessionOutboxRedaction:'||o.id) OR o.error=?2 OR o.error IS NULL OR o.error NOT GLOB '4[0-9][0-9]:*' OR substr(o.error,1,3) IN ('401','408','429')) ORDER BY o.rowid"), &[&self.project,&crate::memory_upload_review::LOCAL_REVIEW])
     }
 
     fn eligible(&self, db: &rusqlite::Connection, p: &Value) -> Result<Vec<Value>> {
@@ -3670,7 +3729,7 @@ fn select_uploads(queued: &[Value], cursor: i64) -> Vec<&Value> {
                 .as_str()
                 .or_else(|| input["resourceId"].as_str())
                 .or_else(|| q["id"].as_str());
-            resources.insert((q["project"].as_str(), resource))
+            resources.insert((q["project"].as_str(), resource)) && q["waitForMemoryReview"] != true
         })
         .collect();
     let start = uploads.partition_point(|q| q["sequence"].as_i64().unwrap_or(0) <= cursor);

@@ -71,8 +71,9 @@ export const isSkillConflictMessage = (message: string) =>
 
 const staleVersionMessage =
   "409: Resource changed; refresh and review the exact version again";
-const needsPlanReview = (upload: Snapshot["outbox"][number]) =>
-  upload.kind === "plan" && upload.reviewable === true;
+const needsUploadReview = (upload: Snapshot["outbox"][number]) =>
+  (upload.kind === "plan" || upload.kind === "memory") &&
+  upload.reviewable === true;
 
 export interface SyncReviewItem {
   projectId: string;
@@ -105,7 +106,7 @@ export function syncReviewItems(
     ...state.resources
       .filter(({ resourceId }) => skillSources.has(resourceId))
       .map(({ projectId }) => projectId),
-    ...state.outbox.filter(needsPlanReview).map(({ project }) => project),
+    ...state.outbox.filter(needsUploadReview).map(({ project }) => project),
   ]);
   return state.projects.flatMap(({ id }) => {
     if (!candidates.has(id)) return [];
@@ -134,7 +135,7 @@ export function syncReviewItems(
               item.messages.some((m) => !isSkillConflictMessage(m)),
           },
         ];
-      const upload = item.uploads.find(needsPlanReview);
+      const upload = item.uploads.find(needsUploadReview);
       return upload
         ? [
             {

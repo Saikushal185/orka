@@ -136,6 +136,12 @@ pub fn snapshot() -> Result<Value> {
     crate::session_forks::annotate(&db, &mut resources)?;
     let outbox: Vec<Value> = db::rows(&db,&format!("SELECT json_object('id',o.id,'project',o.project,'error',o.error,'resourceId',coalesce(json_extract(o.value,'$.resource.resourceId'),json_extract(o.value,'$.resourceId')),'title',coalesce(json_extract(o.value,'$.resource.title'),json_extract(r.value,'$.title')),'kind',coalesce(json_extract(o.value,'$.resource.kind'),json_extract(r.value,'$.kind')),'reviewPath',o.path,'reviewResource',json_extract(o.value,'$.resource'),'sessionResolution',CASE WHEN o.path='/v2/sessions/resolve' AND o.error IS NULL THEN json_object('conflictId',json_extract(o.value,'$.conflictId'),'revision',json_extract(o.value,'$.expectedRevision')) END) FROM outbox o LEFT JOIN resources r ON r.project=o.project AND r.id=coalesce(json_extract(o.value,'$.resource.resourceId'),json_extract(o.value,'$.resourceId')) WHERE o.project IN ({visible})"),&[])?.into_iter().map(|mut row| {
         row["reviewable"] = json!(crate::upload_review::reviewable(row["reviewPath"].as_str().unwrap_or(""), row["error"].as_str(), &row["reviewResource"]));
+        if row["error"] == crate::selective_sharing::OWNER_DECISION_PENDING && crate::memory_upload_review::learned(row["reviewPath"].as_str().unwrap_or(""), &row["reviewResource"]) {
+            row["waitingForOwner"] = json!(true);
+            row["error"] = Value::Null;
+        } else if row["reviewable"] == true && row["error"] == crate::memory_upload_review::CONTEXT_LIMIT {
+            row["error"] = json!(crate::memory_upload_review::LOCAL_REVIEW);
+        }
         if let Some(fields) = row.as_object_mut() {
             fields.remove("reviewPath");
             fields.remove("reviewResource");
@@ -1380,8 +1386,9 @@ pub async fn retry_uploads(project_id: Option<String>) -> Result<()> {
         db.execute(
             "UPDATE outbox SET error=NULL WHERE
                 (?1 IS NULL OR (project=?1 AND (error IS NULL OR error NOT GLOB '4[0-9][0-9]:*' OR substr(error,1,3) IN ('401','408','429'))))
-                AND (path<>'/v2/sessions/resolve' OR error IS NULL OR error NOT IN (?2,?3))",
-            rusqlite::params![project_id, sync::SESSION_CONFLICT_CHANGED, sync::PUBLISH_DENIED],
+                AND (path<>'/v2/sessions/resolve' OR error IS NULL OR error NOT IN (?2,?3))
+                AND (error IS NULL OR error NOT IN (?4,?5,?6))",
+            rusqlite::params![project_id, sync::SESSION_CONFLICT_CHANGED, sync::PUBLISH_DENIED, crate::memory_upload_review::LOCAL_REVIEW, crate::memory_upload_review::CONTEXT_LIMIT, crate::selective_sharing::OWNER_DECISION_PENDING],
         ).map_err(|e| e.to_string())?;
         scope
     };

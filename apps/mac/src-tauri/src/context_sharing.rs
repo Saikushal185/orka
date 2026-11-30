@@ -579,7 +579,7 @@ pub(crate) fn queue_in(
     Ok(json!({"status":"queued"}))
 }
 
-fn wire_change(queued: &Value) -> Result<Value> {
+pub(crate) fn wire_change(queued: &Value) -> Result<Value> {
     let mut change = queued["value"].clone();
     let fields = change.as_object_mut().ok_or("Missing import change")?;
     fields.remove("skillImport");
@@ -627,7 +627,13 @@ pub(crate) fn frozen_skill_proposal(
         .map(|request| json!({"proposal":request})))
 }
 
-pub async fn share(db: &Connection, owner: &str, queued: &Value) -> Result<Value> {
+pub async fn share(
+    db: &Connection,
+    owner: &str,
+    origin: &str,
+    queued: &Value,
+    memory_decisions: bool,
+) -> Result<Value> {
     let automatic_merge = automatic_skill_request(db, queued)?;
     if automatic_merge {
         // Sharing or source access can change while the blobs upload.
@@ -636,7 +642,7 @@ pub async fn share(db: &Connection, owner: &str, queued: &Value) -> Result<Value
     }
     let change = wire_change(queued)?;
     if queued["value"]["reviewRequired"] != true {
-        match crate::sync::api_as(owner, "POST", "/v2/sync/push", Some(&change)).await {
+        match crate::memory_upload_review::push(owner, origin, &change, memory_decisions).await {
             Ok(receipt) => return Ok(receipt),
             Err(error) if error.starts_with("403:") && !automatic_merge => {
                 // Persist the route before submitting, so a lost response retries
@@ -672,6 +678,8 @@ pub(crate) fn memory_outcome(queued: &Value, receipt: &Value) -> Result<Option<&
     if queued["value"]["resource"]["kind"] != "memory"
         || decision["requestId"] != queued["id"]
         || receipt["event"]["resource"]["kind"] != "memory"
+        || receipt["event"]["resource"]["projectId"] != queued["project"]
+        || receipt["event"]["resource"]["resourceId"] != queued["value"]["resource"]["resourceId"]
     {
         return Err("Memory decision differs from the queued update".into());
     }
