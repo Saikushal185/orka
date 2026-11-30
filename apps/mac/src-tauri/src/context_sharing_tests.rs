@@ -1075,11 +1075,60 @@ fn late_memory_receipt_settles_its_own_request_after_a_b_a_content_reuse() {
     let draft_id = &original["value"]["contextDraft"];
     let next = saved_draft(&f.db, draft_id);
     assert_eq!(next["status"], "local");
-    let review = json!({"reviewedFiles":next["resource"]["files"],"reviewedRevision":0});
+    // The reviews page invokes these two native commands with the observed
+    // files and revision. Simulate the remote version delivered by a full pull.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let scope = json!({"projectId":project,"id":draft_id});
+    let mut remote = original["value"]["resource"].clone();
+    remote["projectId"] = json!(project);
+    remote["revision"] = json!(7);
+    remote["files"][0]["hash"] = json!(db::blob(b"Remote memory\n").unwrap());
+    remote["files"][0]["size"] = json!(14);
+    sync::apply_event(&f.db, &json!({"resource":remote,"conflicts":[]})).unwrap();
     governance::reconcile_request_page(&f.db, project, &json!([]), true).unwrap();
-    crate::memory_upload::allow_reviewed(&f.db, project, &next, &review).unwrap();
-    context_sharing::queue(&f.db, &f.project, draft_id.as_str().unwrap()).unwrap();
+    let preview = runtime
+        .block_on(governance::governance_command(
+            "draft".into(),
+            scope.clone(),
+        ))
+        .unwrap();
+    assert_eq!(preview["before"]["content.md"], "Remote memory\n");
+    assert_eq!(preview["files"]["content.md"], "A\n");
+    let mut reviewed = scope;
+    reviewed["reviewedFiles"] = preview["draft"]["resource"]["files"].clone();
+    reviewed["reviewedRevision"] = json!(6);
+    assert!(runtime
+        .block_on(governance::governance_command(
+            "submit-draft".into(),
+            reviewed.clone()
+        ))
+        .is_err());
+    // An interrupted save must leave the predecessor held even when updating
+    // this newer generation and its archived predecessor touches the same row.
+    reviewed["reviewedRevision"] = preview["baseRevision"].clone();
+    f.db.execute_batch("CREATE TRIGGER interrupt_review BEFORE UPDATE ON drafts WHEN json_extract(NEW.value,'$.baseRevision')=7 BEGIN SELECT RAISE(ABORT,'interrupted review'); END").unwrap();
+    assert!(runtime
+        .block_on(governance::governance_command(
+            "submit-draft".into(),
+            reviewed.clone()
+        ))
+        .is_err());
+    assert_eq!(
+        crate::memory_upload::unsettled(&f.db, project, &original["value"]["resource"]).unwrap()[0]
+            ["status"],
+        "checked"
+    );
+    f.db.execute_batch("DROP TRIGGER interrupt_review").unwrap();
+
+    let result = runtime
+        .block_on(governance::governance_command(
+            "submit-draft".into(),
+            reviewed,
+        ))
+        .unwrap();
+    assert_eq!(result["status"], "queued");
     let new = queued(&f);
+    assert_eq!(new["value"]["baseRevision"], 7);
     assert_ne!(new["id"], original["id"]);
     assert_eq!(new["value"]["contextDraft"], *draft_id);
     publish(&f, &original, 1);
