@@ -8,8 +8,6 @@ import type { NativeCommand } from "./native-command.js";
 import type { ProductEvent } from "./product-event.js";
 
 type Outcomes = Readonly<Record<string, ProductEvent>>;
-// Only user-initiated operations whose acknowledged result confirms the outcome.
-// Reads, polling, retries inside the transport, and arguments never enter the event.
 const acknowledged: Readonly<Partial<Record<NativeCommand, Outcomes>>> = {
   project_command: {
     leave: "project_left",
