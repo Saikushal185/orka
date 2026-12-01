@@ -36,6 +36,34 @@ const output = resolve(
 if (!output.endsWith(".zip")) throw new Error("Output must end in .zip");
 if (manifest.extensions["com.openai"].interface.shortDescription.length > 30)
   throw new Error("Plugin subtitle exceeds 30 characters");
+const hostManifest = {
+  name: manifest.name,
+  version: manifest.version,
+  description: manifest.description,
+  author: manifest.author,
+  license: manifest.license,
+  keywords: manifest.keywords,
+};
+const claudeManifestPath = join(root, ".claude-plugin", "plugin.json");
+const expectedClaudeManifest = JSON.stringify(hostManifest, null, 2) + "\n";
+let committedClaudeManifest;
+try {
+  committedClaudeManifest = JSON.parse(
+    await readFile(claudeManifestPath, "utf8"),
+  );
+} catch (error) {
+  throw new Error(
+    `Missing or invalid ${claudeManifestPath}. It must contain:\n${expectedClaudeManifest}`,
+    { cause: error },
+  );
+}
+if (
+  JSON.stringify(committedClaudeManifest, null, 2) + "\n" !==
+  expectedClaudeManifest
+)
+  throw new Error(
+    `${claudeManifestPath} has drifted from plugin.json. Update it to:\n${expectedClaudeManifest}`,
+  );
 const directory = await mkdtemp(join(tmpdir(), "orka-plugin-package-"));
 try {
   const staged = join(directory, "orka");
@@ -70,14 +98,6 @@ try {
       2,
     ) + "\n",
   );
-  const hostManifest = {
-    name: manifest.name,
-    version: manifest.version,
-    description: manifest.description,
-    author: manifest.author,
-    license: manifest.license,
-    keywords: manifest.keywords,
-  };
   await writeFile(
     join(staged, "package.json"),
     JSON.stringify(

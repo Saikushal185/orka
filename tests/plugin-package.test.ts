@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFile } from "node:child_process";
-import { cp, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import {
+  cp,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -36,6 +43,18 @@ await test("plugin ZIP ships one desktop bridge and the same skills for Codex, C
     });
     const codex = await entry(".codex-plugin/plugin.json");
     const claude = await entry(".claude-plugin/plugin.json");
+    const committedClaude = JSON.parse(
+      await readFile("plugins/orka/.claude-plugin/plugin.json", "utf8"),
+    );
+    assert.deepEqual(committedClaude, {
+      name: manifest.name,
+      version: manifest.version,
+      description: manifest.description,
+      author: manifest.author,
+      license: manifest.license,
+      keywords: manifest.keywords,
+    });
+    assert.deepEqual(claude, committedClaude);
     for (const host of [codex, claude]) {
       assert.equal(host.name, manifest.name);
       assert.equal(host.version, manifest.version);
@@ -132,6 +151,32 @@ await test("plugin packaging rejects symlinks inside the package", async () => {
         join(directory, "orka.zip"),
       ]),
       /Invalid plugin package entry/,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+await test("plugin packaging rejects a missing or drifted Claude manifest", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "orka-plugin-test-"));
+  try {
+    const fixture = join(directory, "orka");
+    await cp("plugins/orka", fixture, { recursive: true });
+    const script = join(fixture, "scripts/package.mjs");
+    const claudePath = join(fixture, ".claude-plugin", "plugin.json");
+    const claude = JSON.parse(await readFile(claudePath, "utf8"));
+    await writeFile(
+      claudePath,
+      JSON.stringify({ ...claude, version: "0.0.0" }, null, 2) + "\n",
+    );
+    await assert.rejects(
+      run(process.execPath, [script, join(directory, "orka.zip")]),
+      /has drifted from plugin\.json/,
+    );
+    await rm(claudePath);
+    await assert.rejects(
+      run(process.execPath, [script, join(directory, "orka.zip")]),
+      /Missing or invalid/,
     );
   } finally {
     await rm(directory, { recursive: true, force: true });

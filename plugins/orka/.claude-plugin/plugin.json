@@ -1,0 +1,15 @@
+{
+  "name": "orka",
+  "version": "0.3.3",
+  "description": "Search Orka context, manage project knowledge and reviews, install complete skills, and diagnose local synchronization.",
+  "author": {
+    "name": "Orka"
+  },
+  "license": "GPL-3.0-only",
+  "keywords": [
+    "project-context",
+    "memory",
+    "team-sessions",
+    "claude-code"
+  ]
+}
