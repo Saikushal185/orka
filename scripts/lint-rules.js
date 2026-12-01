@@ -1,5 +1,3 @@
-// Renderer rules that each encode one recurring review finding.
-
 const textMatchers = new Set([
   "includes",
   "startsWith",

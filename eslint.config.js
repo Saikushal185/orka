@@ -28,14 +28,12 @@ const bridgeImport = {
 
 const component = (...names) =>
   names.map((name) => `apps/mac/src/components/${name}`);
-// Modules whose job is to turn native and service error text into a status.
 const errorClassifiers = component(
   "project-invite.ts",
   "sync-issues.ts",
   "sync-panel-model.ts",
   "toast-copy.ts",
 );
-// Screens that still match error text inline. Remove a file once it calls a classifier.
 const unclassifiedErrors = component(
   "governance-dialog.tsx",
   "onboarding/recovery-step.tsx",
@@ -47,7 +45,6 @@ const unclassifiedErrors = component(
   "sign-in-form.tsx",
   "use-repositories.ts",
 );
-// Each hands its URL to a native command and reports a failed handoff.
 const webLinkOwners = component(
   "desktop-updates.tsx",
   "onboarding-auth-layout.tsx",
@@ -152,7 +149,6 @@ export default defineConfig(
     rules: { "orka/no-new-overlay-primitive": "off" },
   },
   {
-    // Probes CSS relative-color support; the string is not a style.
     files: ["apps/mac/src/components/pierre-diffs-compat.ts"],
     rules: { "orka/no-color-literal": "off" },
   },
