@@ -90,6 +90,10 @@ fn main() {
     };
     let _launch = match updates::initialize(&mut args) {
         Ok(Some(guard)) => guard,
+        Ok(None) if args.get(1).is_some_and(|a| a == "--orka-open-session") => {
+            eprintln!("Orka could not start the session launcher. Open Orka to check its update status, then retry.");
+            std::process::exit(1);
+        }
         Ok(None) => return,
         Err(error) => {
             eprintln!("{error}");
@@ -114,6 +118,16 @@ fn main() {
         if let Err(error) = plugin_mcp::run() {
             eprintln!("{error}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--orka-open-session") {
+        match session_launcher::open_cli(&args[2..]) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("Orka open session: {error}");
+                std::process::exit(1);
+            }
         }
         return;
     }
