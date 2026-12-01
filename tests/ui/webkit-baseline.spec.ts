@@ -23,6 +23,9 @@ test("startup reaches the welcome screen without APIs newer than the macOS 12.0 
   await startupFixture(page);
   expect(await page.evaluate(() => typeof [].at)).toBe("undefined");
   await expect(
+    page.getByRole("button", { name: "Sign In", exact: true }),
+  ).toBeEnabled();
+  await expect(
     page.getByRole("heading", { name: "Get started with Orka" }),
   ).toBeVisible();
 });
