@@ -372,6 +372,8 @@ mod doctor_tests {
 mod global_skill_tests;
 #[path = "governance_tests.rs"]
 mod governance_tests;
+#[path = "handoff_tests.rs"]
+mod handoff_tests;
 #[path = "hook_capture_tests.rs"]
 mod hook_capture_tests;
 #[path = "local_resource_tests.rs"]
@@ -1587,6 +1589,18 @@ impl Fixture {
             db,
             project,
         }
+    }
+    fn mock_claude(&self) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = self._home.path().join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            bin.join("claude"),
+            "#!/bin/sh\nprintf '2.1.286 (Claude Code)\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
     }
     fn select_codex_binary(&self) {
         if let Some(binary) = std::env::var_os("ORKA_TEST_CODEX_BINARY") {
