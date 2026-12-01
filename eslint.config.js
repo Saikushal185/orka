@@ -241,6 +241,7 @@ export default defineConfig(
         featureImportExceptions,
         featureTypeImportExceptions,
       ],
+      "orka/webkit-baseline": "error",
     },
   },
   {
