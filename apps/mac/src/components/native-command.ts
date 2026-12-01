@@ -1,4 +1,3 @@
-// Commands registered by the native handler in src-tauri/src/main.rs, in its order.
 export type NativeCommand =
   | "menu_bar_snapshot"
   | "menu_bar_action"

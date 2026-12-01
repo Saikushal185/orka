@@ -4,7 +4,6 @@ import globals from "globals";
 import tseslint from "typescript-eslint";
 import reactHooks from "eslint-plugin-react-hooks";
 
-// Onboarding is a full-screen sequence rather than a dialog.
 const dialogOwners = [
   "apps/mac/src/components/modal.tsx",
   "apps/mac/src/components/onboarding/**",
@@ -14,7 +13,6 @@ const dialogImport = {
   message:
     "Use Modal or Drawer from components/modal.js so every dialog shares one frame.",
 };
-// Usage delivery sits below the bridge, which records through it. Tests import the mock.
 const bridgeOwners = [
   "apps/mac/src/components/product-command.ts",
   "apps/mac/src/components/desktop-usage.tsx",
@@ -36,7 +34,6 @@ export default defineConfig(
       "**/gen/**",
       "artifacts/**",
       ".runtime/**",
-      // The backend has its own dependency graph, TypeScript project and lint command.
       "server/**",
       ".agents/skills/fluid-functionalism/**",
       ".claude/skills/fluid-functionalism/**",
@@ -93,7 +90,6 @@ export default defineConfig(
   {
     files: ["tests/ui/**/*.ts", "tests/e2e/**/*.ts"],
     languageOptions: { globals: globals.browser },
-    // Browser fixtures emulate the native bridge, including deliberately malformed responses.
     rules: { "@typescript-eslint/no-explicit-any": "off" },
   },
 );
