@@ -132,6 +132,11 @@ const noColorLiteral = {
   },
 };
 
+const rendererEntryFiles = ["app.tsx", "main.tsx", "onboarding-preview.ts"];
+const rendererEntryModules = new Set(
+  rendererEntryFiles.map((file) => path.posix.parse(file).name),
+);
+
 function rendererPath(file) {
   const root = "/apps/mac/src/";
   const filename = file.split(path.sep).join("/");
@@ -149,7 +154,7 @@ function area(file) {
   }
   if (feature)
     return folder === "hooks" || folder === "lib" ? folder : undefined;
-  return /^(app|main|onboarding-preview)\.[jt]sx?$/.test(file) ? "app" : "root";
+  return "root";
 }
 
 const allowlist = {
@@ -173,7 +178,7 @@ const featureBoundaries = {
     if (!file) return {};
     const [dependencies = {}, exceptions = {}, typeExceptions = {}] =
       context.options;
-    const from = area(file);
+    const from = rendererEntryFiles.includes(file) ? "app" : area(file);
     if (!from || !Object.hasOwn(dependencies, from)) {
       return {
         Program(node) {
@@ -189,7 +194,10 @@ const featureBoundaries = {
           : source?.value;
       if (typeof specifier !== "string" || !specifier.startsWith(".")) return;
       const target = rendererPath(
-        path.resolve(path.dirname(context.filename), specifier),
+        path.resolve(
+          path.dirname(context.filename),
+          specifier.split(/[?#]/, 1)[0],
+        ),
       );
       if (!target || exceptions[file]?.includes(target)) return;
       const typeOnly =
@@ -197,7 +205,11 @@ const featureBoundaries = {
         node.importKind === "type" ||
         node.exportKind === "type";
       if (typeOnly && typeExceptions[file]?.includes(target)) return;
-      const to = area(target);
+      const modulePath = path.posix.parse(target);
+      const to =
+        !modulePath.dir && rendererEntryModules.has(modulePath.name)
+          ? "app"
+          : area(target);
       if (to === from || allowed.includes(to)) return;
       context.report({
         node,

@@ -186,12 +186,22 @@ await test("entry points compose features without exposing an upward dependency"
   const feature =
     'export * from "./components/connectors/plugin-authorization.js";';
   assert.deepEqual(await rendererRules(feature, "app.tsx"), []);
+  assert.deepEqual(await rendererRules(feature, "app.ts"), [
+    "orka/feature-boundaries",
+  ]);
   assert.deepEqual(await rendererRules(feature, "zz-lint-sample.ts"), [
     "orka/feature-boundaries",
   ]);
   assert.deepEqual(
     await rules(
       'export { App } from "../../app.js";',
+      "connectors/zz-lint-sample.ts",
+    ),
+    ["orka/feature-boundaries"],
+  );
+  assert.deepEqual(
+    await rules(
+      'export { default as source } from "../../app.tsx?raw";',
       "connectors/zz-lint-sample.ts",
     ),
     ["orka/feature-boundaries"],
