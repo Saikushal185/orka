@@ -5,7 +5,6 @@ import tseslint from "typescript-eslint";
 import reactHooks from "eslint-plugin-react-hooks";
 import orka from "./scripts/lint-rules.js";
 
-// Onboarding is a full-screen sequence rather than a dialog.
 const dialogOwners = [
   "apps/mac/src/components/ui/modal.tsx",
   "apps/mac/src/components/onboarding/**",
@@ -15,7 +14,6 @@ const dialogImport = {
   message:
     "Use Modal or Drawer from components/ui/modal.js so every dialog shares one frame.",
 };
-// Usage delivery sits below the bridge, which records through it. Tests import the mock.
 const bridgeOwners = [
   "apps/mac/src/components/platform/product-command.ts",
   "apps/mac/src/components/platform/desktop-usage.tsx",
@@ -30,14 +28,12 @@ const bridgeImport = {
 
 const component = (...names) =>
   names.map((name) => `apps/mac/src/components/${name}`);
-// Modules whose job is to turn native and service error text into a status.
 const errorClassifiers = component(
   "projects/project-invite.ts",
   "sync/sync-issues.ts",
   "sync/sync-panel-model.ts",
   "ui/toast-copy.ts",
 );
-// Screens that still match error text inline. Remove a file once it calls a classifier.
 const unclassifiedErrors = component(
   "access/governance-dialog.tsx",
   "onboarding/recovery-step.tsx",
@@ -49,7 +45,6 @@ const unclassifiedErrors = component(
   "account/sign-in-form.tsx",
   "projects/use-repositories.ts",
 );
-// Each hands its URL to a native command and reports a failed handoff.
 const webLinkOwners = component(
   "updates/desktop-updates.tsx",
   "account/onboarding-auth-layout.tsx",
@@ -68,15 +63,11 @@ const overlayOwners = component(
   "sync/sync-menu.tsx",
 );
 
-// What each renderer folder may import, besides itself. The first four are layers:
-// nothing in them may reach up into a feature. The rest record today's feature
-// dependencies so a new one is a deliberate edit here.
 const shared = ["app", "hooks", "lib", "platform", "ui"];
 const featureDependencies = {
   lib: ["app"],
   hooks: ["app", "lib"],
   platform: ["app", "lib"],
-  // loading-region clears permission drafts when a scope changes.
   ui: ["app", "hooks", "lib", "platform", "settings"],
   connectors: shared,
   dev: shared,
@@ -151,7 +142,6 @@ export default defineConfig(
       "**/gen/**",
       "artifacts/**",
       ".runtime/**",
-      // The backend has its own dependency graph, TypeScript project and lint command.
       "server/**",
       ".agents/skills/fluid-functionalism/**",
       ".claude/skills/fluid-functionalism/**",
@@ -230,14 +220,12 @@ export default defineConfig(
     rules: { "orka/no-new-overlay-primitive": "off" },
   },
   {
-    // Probes CSS relative-color support; the string is not a style.
     files: ["apps/mac/src/components/reader/pierre-diffs-compat.ts"],
     rules: { "orka/no-color-literal": "off" },
   },
   {
     files: ["tests/ui/**/*.ts", "tests/e2e/**/*.ts"],
     languageOptions: { globals: globals.browser },
-    // Browser fixtures emulate the native bridge, including deliberately malformed responses.
     rules: { "@typescript-eslint/no-explicit-any": "off" },
   },
 );

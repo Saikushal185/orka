@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ESLint } from "eslint";
 
-// Samples are not on disk, so lint them without the type-aware project service.
 const eslint = new ESLint({
   cwd: new URL("..", import.meta.url).pathname,
   overrideConfig: [

@@ -103,8 +103,6 @@ interface ResourceMenuContextValue {
 const ResourceMenuContext = createContext<ResourceMenuContextValue | null>(
   null,
 );
-// A Pi row exposes Orka's private copy of the live session, not the shared
-// snapshot. Later private turns must not invalidate a review of that snapshot.
 const identity = (resource: ProjectResource) =>
   JSON.stringify([
     resource.projectId,
@@ -511,7 +509,6 @@ export function resourceViewMenuActions(
   return items;
 }
 
-/** Actions not listed here open, copy or locate the item. */
 const actionGroups: Record<string, string> = {
   share: "share",
   "browser-handoff": "share",
@@ -843,7 +840,6 @@ function ResourceMenuTarget({
   return children(primary);
 }
 
-/** One list: the "More actions" submenu's items take its place. */
 const flatten = (actions: ItemMenuAction[]) =>
   actions.flatMap((action) =>
     action.id === "more" && action.children ? action.children : [action],
@@ -864,7 +860,6 @@ export function ResourceItemMenu({
   sessionSelection?: SessionSnapshotSelection | null;
   handoffSelection?: SessionSnapshotSelection | null;
   extraActions?: ItemMenuAction[];
-  /** Show every action in one list instead of nesting the rest under More. */
   flat?: boolean;
   onOpenChange?: (open: boolean) => void;
   children: (actions: ItemMenuAction[]) => React.ReactElement;

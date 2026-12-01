@@ -1,4 +1,3 @@
-// Renderer rules that each encode one recurring review finding.
 import path from "node:path";
 
 const textMatchers = new Set([
