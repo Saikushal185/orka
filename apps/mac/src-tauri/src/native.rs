@@ -959,6 +959,14 @@ impl Hooks {
             restore,
         ))
     }
+    pub(crate) fn install_for_connection(root: &Path) -> Result<()> {
+        if cfg!(windows) {
+            // Windows attachment leaves provider configuration alone until native hooks are supported.
+            return Ok(());
+        }
+        Self::install(root)
+    }
+
     pub fn install(root: &Path) -> Result<()> {
         let base = root.canonicalize().map_err(|e| e.to_string())?;
         let executable = crate::updates::executable().map_err(|e| e.to_string())?;

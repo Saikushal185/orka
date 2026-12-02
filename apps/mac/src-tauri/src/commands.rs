@@ -833,7 +833,7 @@ pub fn connect_project(id: String, path: String) -> Result<()> {
             return Err("Disconnect the project before changing its folder".into());
         }
     }
-    native::Hooks::install(&root)?;
+    native::Hooks::install_for_connection(&root)?;
     p["folderIdentity"] = json!(indexer::folder_identity(&root)?);
     p["path"] = json!(root);
     db::upsert(&db, "projects", &id, &id, &p)?;

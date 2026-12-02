@@ -1182,7 +1182,7 @@ pub(crate) async fn connect_sources_locked(
             .as_str()
             .filter(|path| used.contains(Path::new(path)))
         {
-            native::Hooks::install(Path::new(path))?;
+            native::Hooks::install_for_connection(Path::new(path))?;
         }
     }
     project["sources"] = json!(sources);

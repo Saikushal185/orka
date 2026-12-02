@@ -24,8 +24,12 @@ const SKILL_DIRECTORIES: [&str; 2] = [".agents/skills", ".claude/skills"];
 pub(crate) struct Poll(tokio::task::JoinHandle<()>);
 
 impl Poll {
-    pub(crate) fn start() -> Self {
-        Self(tokio::spawn(watch::run(
+    pub(crate) fn start() -> Option<Self> {
+        if cfg!(windows) {
+            // Native Windows worktree artifacts need verified Git protection and hook commands.
+            return None;
+        }
+        Some(Self(tokio::spawn(watch::run(
             Backoff::default(),
             watch::Watches::default(),
             Duration::from_secs(5),
@@ -66,7 +70,7 @@ impl Poll {
                     eprintln!("Worktree integration: {error}");
                 }
             },
-        )))
+        ))))
     }
 }
 
