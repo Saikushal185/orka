@@ -53,6 +53,7 @@ import type {
   ResourceView,
 } from "../reader/use-resource-view.js";
 import { sourcePath } from "../projects/project-sources.js";
+import { isSnapshotSource, sourceName } from "../projects/source-label.js";
 import { skillReviewState } from "../skills/skill-review-state.js";
 import { useResourceActions, type Run } from "./use-resource-actions.js";
 import { QueuedUploadReview } from "../sharing/queued-upload-review.js";
@@ -108,17 +109,22 @@ interface ResourceMenuContextValue {
 const ResourceMenuContext = createContext<ResourceMenuContextValue | null>(
   null,
 );
-const identity = (resource: ProjectResource) =>
-  JSON.stringify([
+// A Pi or OpenCode row exposes Orka's private copy of the live session, not
+// the shared snapshot. Later private turns must not invalidate a review of that
+// snapshot.
+const identity = (resource: ProjectResource) => {
+  const snapshot = isSnapshotSource(resource.source);
+  return JSON.stringify([
     resource.projectId,
     resource.resourceId,
     Boolean(resource.oversizedLocalSession),
-    resource.source === "pi"
+    snapshot
       ? (resource.sharedRevision ?? resource.revision)
       : resource.revision,
-    resource.source === "pi" ? null : resource.hash,
-    resource.source === "pi" ? null : resource.files,
+    snapshot ? null : resource.hash,
+    snapshot ? null : resource.files,
   ]);
+};
 
 const resourceKey = (resource: ProjectResource) =>
   `${resource.projectId}/${resource.resourceId}`;
@@ -130,7 +136,7 @@ export function canDeleteSharedResource(
 ) {
   if (
     resource.local ||
-    (resource.localChanges && resource.source !== "pi") ||
+    (resource.localChanges && !isSnapshotSource(resource.source)) ||
     resource.revision < 1 ||
     resource.deleted
   )
@@ -1182,8 +1188,8 @@ function ResourceCommandDialog({
         return;
       }
       context.onNotice(
-        resource.source === "pi"
-          ? "Snapshot removed from shared history. The Pi session on its Mac is unchanged."
+        isSnapshotSource(resource.source)
+          ? `Snapshot removed from shared history. The ${sourceName(resource.source)} session on its Mac is unchanged.`
           : "Shared item deleted. Local copies follow sync and review rules.",
       );
       finished = true;

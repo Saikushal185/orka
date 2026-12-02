@@ -15,7 +15,7 @@ use std::{
 };
 use uuid::Uuid;
 pub fn binary(tool: &str) -> Result<PathBuf> {
-    if !["codex", "claude", "pi"].contains(&tool) {
+    if !["codex", "claude", "pi", "opencode"].contains(&tool) {
         return Err("Unknown tool".into());
     }
     let mut candidates = vec![
@@ -39,6 +39,9 @@ pub fn binary(tool: &str) -> Result<PathBuf> {
     }
     if tool == "claude" {
         candidates.push(home.join(".claude/local/claude"));
+    }
+    if tool == "opencode" {
+        candidates.push(home.join(".opencode/bin/opencode"));
     }
     if let Ok(entries) = fs::read_dir(home.join(".nvm/versions/node")) {
         let mut versions: Vec<_> = entries
@@ -582,12 +585,12 @@ pub fn session_cwd(tool: &str, records: &[Value]) -> Result<PathBuf> {
     if !cwd.is_absolute() {
         return Err("Session cwd must be absolute".into());
     }
-    if tool == "pi"
+    if matches!(tool, "pi" | "opencode")
         && cwd
             .components()
             .any(|part| part == std::path::Component::ParentDir)
     {
-        return Err("Pi session cwd cannot contain parent components".into());
+        return Err("Session cwd cannot contain parent components".into());
     }
     Ok(cwd)
 }
@@ -604,6 +607,8 @@ pub fn session_info(tool: &str, records: &[Value]) -> Result<(String, PathBuf, S
             .filter(|record| record["type"] == "message")
             .find_map(title_from_record)
             .unwrap_or_else(|| "Pi session".into())
+    } else if tool == "opencode" {
+        crate::session_presentation::title(records).unwrap_or_else(|| "OpenCode session".into())
     } else {
         transcript_title(records)
     };
