@@ -1,7 +1,7 @@
 //! Integration with a logged-in Linux desktop session.
 use std::path::Path;
 
-const INSTALLED_BINARY: &str = "/usr/bin/orka";
+const INSTALLED_BINARY: &str = env!("ORKA_LINUX_PLUGIN_BRIDGE");
 
 pub(crate) fn installed(executable: &Path) -> bool {
     std::fs::canonicalize(executable).is_ok_and(|path| path == Path::new(INSTALLED_BINARY))
