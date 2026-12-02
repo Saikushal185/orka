@@ -152,6 +152,9 @@ fn normalize(db: &Connection, project: &Value, entry: &Value) -> Result<Option<V
         resource
     };
     resource["files"] = input["files"].clone();
+    if let Some(fields) = resource.as_object_mut() {
+        fields.remove("sessionFormat");
+    }
     if input["nativeSession"] == true {
         resource["nativeSession"] = json!(true);
     }
@@ -385,6 +388,25 @@ fn local_entry(db: &Connection, id: &str) -> Result<Option<(Value, Value)>> {
         }
     }
     Ok(None)
+}
+
+pub(crate) fn discovered_skill(
+    db: &Connection,
+    project: &Value,
+    id: &str,
+) -> Result<Option<Value>> {
+    let project_id = project["id"].as_str().ok_or("Missing project")?;
+    let entry = db::rows(
+        db,
+        "SELECT value FROM local_resources WHERE id=? AND project=? AND json_extract(value,'$.resource.kind')='skill'",
+        &[&id, &project_id],
+    )?
+    .into_iter()
+    .next();
+    match entry {
+        Some(entry) => normalize(db, project, &entry),
+        None => Ok(None),
+    }
 }
 
 pub fn resource(db: &Connection, id: &str) -> Result<Value> {

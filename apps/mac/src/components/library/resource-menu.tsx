@@ -2,6 +2,7 @@ import { productAction } from "../platform/desktop-usage.js";
 import {
   BookOpenIcon,
   CodeIcon,
+  CloudIcon,
   CopyIcon,
   DownloadIcon,
   EllipsisIcon,
@@ -58,6 +59,7 @@ import { useResourceActions, type Run } from "./use-resource-actions.js";
 import { QueuedUploadReview } from "../sharing/queued-upload-review.js";
 import { ArtifactLinkDialog } from "./artifact-link-dialog.js";
 import { BrowserHandoffDialog } from "../sharing/browser-handoff-dialog.js";
+import { PrivateCloudDialog } from "../sharing/private-cloud-dialog.js";
 import { useWorkspaceScope } from "../platform/workspace-cache.js";
 import {
   fileSize,
@@ -73,13 +75,16 @@ type ResourceRequest =
   | "launch"
   | "retry-upload"
   | "public-link"
-  | "browser-handoff";
+  | "browser-handoff"
+  | "private-cloud";
 
 interface ResourceMenuContextValue {
   scope: string;
   state: Snapshot;
   busy: boolean;
   browserHandoffOrigin: string | null;
+  privateCloud: boolean;
+  teamCompactSessions: boolean;
   sharedArtifact: (resource: ProjectResource) => ProjectResource | undefined;
   act: Run;
   onOpen: (resource: ProjectResource, compare?: ResourceComparison) => void;
@@ -167,6 +172,8 @@ export function ResourceMenuProvider({
   | "reviewUpload"
   | "sharedArtifact"
   | "browserHandoffOrigin"
+  | "privateCloud"
+  | "teamCompactSessions"
 > & {
   resources: ProjectResource[];
   onOpenHandoffs?: () => void;
@@ -192,6 +199,9 @@ export function ResourceMenuProvider({
     service: string;
     publicLinkOrigin: string | null;
     browserHandoffOrigin: string | null;
+    privateCloud: boolean;
+    teamCompactSessions: boolean;
+    browserHandoffSkills: boolean;
   } | null>(null);
   useEffect(() => {
     if (!account || !service) {
@@ -202,6 +212,9 @@ export function ResourceMenuProvider({
     void invoke<{
       artifactLibrary?: number;
       browserHandoffs?: number;
+      privateCloud?: number;
+      teamCompactSessions?: number;
+      browserHandoffSkills?: number;
       auth?: { browserOrigin?: string };
     }>("auth_capabilities", { apiUrl: service })
       .then((instance) => {
@@ -216,6 +229,9 @@ export function ResourceMenuProvider({
           publicLinkOrigin:
             cloud && instance?.artifactLibrary === 1 ? origin : null,
           browserHandoffOrigin: instance?.browserHandoffs === 1 ? origin : null,
+          privateCloud: instance?.privateCloud === 1,
+          teamCompactSessions: instance?.teamCompactSessions === 1,
+          browserHandoffSkills: instance?.browserHandoffSkills === 1,
         });
       })
       .catch(() => {});
@@ -294,6 +310,8 @@ export function ResourceMenuProvider({
   const context: ResourceMenuContextValue = {
     ...props,
     browserHandoffOrigin,
+    privateCloud: currentCapabilities?.privateCloud ?? false,
+    teamCompactSessions: currentCapabilities?.teamCompactSessions ?? false,
     isCurrent,
     sharedArtifact,
     request: (kind, resource, options) => {
@@ -394,6 +412,7 @@ export function ResourceMenuProvider({
             serviceOrigin={service}
             sessionSelection={request.sessionSelection ?? undefined}
             linkOrigin={browserHandoffOrigin}
+            supportsSkills={currentCapabilities?.browserHandoffSkills ?? false}
             stale={!hasHandoffSession(request.resource)}
             onOpenHandoffs={onOpenHandoffs}
             onClose={() => setRequest(null)}
@@ -403,6 +422,18 @@ export function ResourceMenuProvider({
                 request.resource.resourceId,
                 request.returnFocus,
               )
+            }
+          />
+        ) : request.kind === "private-cloud" ? (
+          <PrivateCloudDialog
+            key={identity(request.resource)}
+            resource={request.resource}
+            accountId={account}
+            serviceOrigin={service}
+            stale={!isCurrent(request.resource)}
+            onClose={() => setRequest(null)}
+            onCloseAutoFocus={(event) =>
+              restoreResourceFocus(event, request.resource.resourceId)
             }
           />
         ) : request.kind === "share" ? (
@@ -516,6 +547,7 @@ export function resourceViewMenuActions(
 
 const actionGroups: Record<string, string> = {
   share: "share",
+  "private-cloud": "share",
   "browser-handoff": "share",
   "public-link": "share",
   "review-incoming": "review",
@@ -809,6 +841,19 @@ function ResourceMenuTarget({
           returnFocus,
         }),
     });
+  if (
+    context.privateCloud &&
+    !resource.deleted &&
+    !oversized &&
+    resource.owner === context.state.user
+  )
+    items.push({
+      id: "private-cloud",
+      icon: CloudIcon,
+      label: "Save to Private Cloud…",
+      disabled: context.busy,
+      onSelect: () => context.request("private-cloud", resource),
+    });
   const configureAction = (item: ItemMenuAction): ItemMenuAction => ({
     ...item,
     group: actionGroups[item.id] ?? "item",
@@ -817,6 +862,7 @@ function ResourceMenuTarget({
       "compare",
       "launch",
       "share",
+      "private-cloud",
       "browser-handoff",
       "public-link",
       "delete",
