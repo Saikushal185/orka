@@ -9,17 +9,16 @@ pub(crate) fn installed(executable: &Path) -> bool {
 
 pub(crate) mod background {
     use super::{installed, Path};
-    use crate::db::Result;
-    use std::process::Command;
+    use crate::{db::Result, session_launcher};
+    use std::{process::Command, time::Duration};
 
     const SERVICE: &str = "/usr/lib/systemd/user/orka-sync@.service";
     const SESSION: &str = "graphical-session.target";
 
     fn systemctl(args: &[&str]) -> bool {
-        Command::new("/usr/bin/systemctl")
-            .arg("--user")
-            .args(args)
-            .output()
+        let mut command = Command::new("/usr/bin/systemctl");
+        command.arg("--user").args(args);
+        session_launcher::output(&mut command, Duration::from_secs(20))
             .is_ok_and(|output| output.status.success())
     }
 
@@ -28,7 +27,9 @@ pub(crate) mod background {
     }
 
     fn package_installed() -> bool {
-        Path::new(SERVICE).is_file() && std::env::current_exe().is_ok_and(|path| installed(&path))
+        !(cfg!(debug_assertions) && std::env::var_os("ORKA_TEST_HOME").is_some())
+            && Path::new(SERVICE).is_file()
+            && std::env::current_exe().is_ok_and(|path| installed(&path))
     }
 
     pub(crate) fn configure(enabled: bool) -> Result<()> {
@@ -51,7 +52,7 @@ pub(crate) mod background {
             return Err("Sign in to a graphical Linux desktop to enable background sync.".into());
         }
         let was_enabled = systemctl(&["is-enabled", "--quiet", &unit]);
-        if systemctl(&["enable", "--now", &unit]) {
+        if systemctl(&["enable", &unit]) && systemctl(&["restart", &unit]) {
             return Ok(());
         }
         if !was_enabled {
@@ -103,29 +104,75 @@ pub(crate) mod terminal {
     }
 }
 
-pub(crate) fn exchange_directories(from: &Path, to: &Path) -> crate::db::Result<()> {
+pub(crate) mod active_files {
+    use super::Path;
+    use crate::session_launcher;
+    use std::{io::ErrorKind, path::PathBuf, process::Command, time::Duration};
+
+    pub(crate) fn within(root: &Path) -> bool {
+        match root.metadata() {
+            Ok(metadata) if metadata.is_dir() => {
+                let mut command = lsof();
+                command.arg("+D").arg(root);
+                may_be_open(&mut command)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn any(paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let mut command = lsof();
+        command.arg("--").args(paths);
+        may_be_open(&mut command)
+    }
+
+    fn lsof() -> Command {
+        let mut command = Command::new("/usr/bin/lsof");
+        // A desktop integration only inspects native history held by its own UID.
+        command.args(["-t", "-a", "-u"]);
+        command.arg(unsafe { libc::geteuid() }.to_string());
+        command
+    }
+
+    fn may_be_open(command: &mut Command) -> bool {
+        match session_launcher::output(command, Duration::from_secs(2)) {
+            Ok(output) => {
+                !output.stdout.is_empty()
+                    || !output.stderr.is_empty()
+                    || !matches!(output.status.code(), Some(0 | 1))
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+pub(crate) fn rename_directory(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let from = CString::new(from.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
-    let to = CString::new(to.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
-    // Both paths are live C strings. RENAME_EXCHANGE updates the two directory entries together.
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // Both paths are live C strings and the call does not retain their pointers.
     let renamed = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,
             to.as_ptr(),
-            libc::RENAME_EXCHANGE,
+            flags,
         )
     };
     if renamed != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::exchange_directories;
+    use super::rename_directory;
     use std::fs;
 
     #[test]
@@ -138,14 +185,16 @@ mod tests {
         fs::write(old.join("SKILL.md"), "original").unwrap();
         fs::write(stage.join("SKILL.md"), "updated").unwrap();
 
-        exchange_directories(&stage, &old).unwrap();
+        rename_directory(&stage, &old, libc::RENAME_EXCHANGE).unwrap();
         assert_eq!(fs::read_to_string(old.join("SKILL.md")).unwrap(), "updated");
         assert_eq!(
             fs::read_to_string(stage.join("SKILL.md")).unwrap(),
             "original"
         );
 
-        assert!(exchange_directories(&root.path().join("missing"), &old).is_err());
+        assert!(
+            rename_directory(&root.path().join("missing"), &old, libc::RENAME_EXCHANGE).is_err()
+        );
         assert_eq!(fs::read_to_string(old.join("SKILL.md")).unwrap(), "updated");
     }
 }

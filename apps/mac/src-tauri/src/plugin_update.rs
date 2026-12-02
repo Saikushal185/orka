@@ -7,14 +7,12 @@ use fs2::FileExt;
 use semver::Version;
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(target_os = "macos")]
+use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use std::{
-    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{Cursor, Read},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -505,10 +503,10 @@ enum DirectoryRename {
     RequireNew,
 }
 
+#[cfg(target_os = "macos")]
 fn rename_directory(left: &Path, right: &Path, operation: DirectoryRename) -> std::io::Result<()> {
     let left = CString::new(left.as_os_str().as_bytes())?;
     let right = CString::new(right.as_os_str().as_bytes())?;
-    #[cfg(target_os = "macos")]
     let result = unsafe {
         let flags = match operation {
             DirectoryRename::ReplaceAtomically => libc::RENAME_SWAP,
@@ -516,24 +514,19 @@ fn rename_directory(left: &Path, right: &Path, operation: DirectoryRename) -> st
         };
         libc::renamex_np(left.as_ptr(), right.as_ptr(), flags)
     };
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        let flags = match operation {
-            DirectoryRename::ReplaceAtomically => libc::RENAME_EXCHANGE,
-            DirectoryRename::RequireNew => libc::RENAME_NOREPLACE,
-        };
-        libc::renameat2(
-            libc::AT_FDCWD,
-            left.as_ptr(),
-            libc::AT_FDCWD,
-            right.as_ptr(),
-            flags,
-        )
-    };
     if result != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn rename_directory(left: &Path, right: &Path, operation: DirectoryRename) -> std::io::Result<()> {
+    let flags = match operation {
+        DirectoryRename::ReplaceAtomically => libc::RENAME_EXCHANGE,
+        DirectoryRename::RequireNew => libc::RENAME_NOREPLACE,
+    };
+    crate::linux_platform::rename_directory(left, right, flags)
 }
 
 fn stage_package(

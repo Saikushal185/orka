@@ -29,7 +29,6 @@ fn main() {
         assert!(status.success(), "Bundled Orka plugin packaging failed");
     }
 
-
     tauri_build::build();
     println!("cargo:rerun-if-changed=icons");
 }

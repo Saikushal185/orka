@@ -280,12 +280,16 @@ pub fn install(base: &Path, destination: &Path, files: &[Value]) -> Result<()> {
                 }
             }
             #[cfg(target_os = "linux")]
-            crate::linux_platform::exchange_directories(staged.path(), destination)
-                .map_err(|error| error.to_string())?;
+            crate::linux_platform::rename_directory(
+                staged.path(),
+                destination,
+                libc::RENAME_EXCHANGE,
+            )
+            .map_err(|error| error.to_string())?;
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             return Err("Replacing an installed skill is unavailable on this platform.".into());
         } else {
-            fs::rename(staged.path(), destination).map_err(|error| error.to_string())?;
+            fs::rename(staged.path(), destination).map_err(|e| e.to_string())?;
         }
         fs::File::open(parent)
             .and_then(|f| f.sync_all())
