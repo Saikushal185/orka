@@ -30,6 +30,7 @@ import React, {
 import { Channel } from "@tauri-apps/api/core";
 import { useQuery } from "@tanstack/react-query";
 import { invoke } from "../platform/product-command.js";
+import { fileManagerAction } from "../platform/file-manager.js";
 import type {
   Project,
   ProjectResource,
@@ -715,7 +716,7 @@ function ResourceMenuTarget({
     secondary.push({
       id: "reveal",
       icon: FolderIcon,
-      label: "Show in Finder",
+      label: fileManagerAction(context.state.platform),
       disabled: context.busy,
       onSelect: () =>
         void context.act(
