@@ -185,42 +185,75 @@ fn check_destination(path: &Path, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn persist_file(staged: NamedTempFile, destination: &Path) -> io::Result<()> {
+pub(crate) fn check_existing_name(path: &Path) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing file name"))?;
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent"))?;
+    let path = fs::canonicalize(parent)?.join(name);
+    fixed_drive(&path)?;
+    check_destination(&path, name)
+}
+
+fn prepared_destination(destination: &Path) -> io::Result<std::path::PathBuf> {
     let parent = destination
         .parent()
-        .filter(|path| !path.as_os_str().is_empty());
-    let parent =
-        parent.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent"))?;
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent"))?;
     let name = destination
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing file name"))?;
-    if let Some(name) = name.to_str() {
-        validate_relative_path(name)?;
-    }
-    // Canonicalize the parent so long paths use Windows extended-length syntax.
-    // Keep the final name literal so replacement never follows a destination link.
+    let text = name.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unsupported file name encoding",
+        )
+    })?;
+    validate_relative_path(text)?;
+    // Canonicalize the parent for Windows extended paths. Keep the final name literal.
     let destination = fs::canonicalize(parent)?.join(name);
     fixed_drive(&destination)?;
     check_destination(&destination, name)?;
+    Ok(destination)
+}
+
+fn write_through_move(source: &[u16], destination: &Path, replace: bool) -> io::Result<()> {
+    let target = wide(destination.as_os_str())?;
+    let mut flags = MOVEFILE_WRITE_THROUGH;
+    if replace {
+        flags |= MOVEFILE_REPLACE_EXISTING;
+    }
+    // Both terminated paths remain allocated until the same-volume move returns.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn persist_file(staged: NamedTempFile, destination: &Path) -> io::Result<()> {
+    let destination = prepared_destination(destination)?;
     let mut staged = staged.into_temp_path();
     let source = wide(fs::canonicalize(&staged)?.as_os_str())?;
-    let target = wide(destination.as_os_str())?;
     // Remove tempfile's temporary file attribute before publishing persistent bytes.
     if unsafe { SetFileAttributesW(source.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    // Both terminated paths remain allocated until the same-volume move returns.
-    if unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    write_through_move(&source, &destination, true)?;
     staged.disable_cleanup(true);
+    Ok(())
+}
+
+pub(crate) fn publish_new_directory(
+    staged: tempfile::TempDir,
+    destination: &Path,
+) -> io::Result<()> {
+    let destination = prepared_destination(destination)?;
+    let source = wide(fs::canonicalize(staged.path())?.as_os_str())?;
+    write_through_move(&source, &destination, false)?;
+    let _ = staged.keep();
     Ok(())
 }
 
@@ -286,6 +319,29 @@ mod tests {
             assert!(validate_relative_path(invalid).is_err(), "{invalid}");
         }
         validate_relative_path("folder/résumé draft.md").unwrap();
+    }
+
+    #[test]
+    fn publish_directory_preserves_any_existing_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("Initial Skill");
+        let create_stage = || {
+            let stage = tempfile::tempdir_in(directory.path()).unwrap();
+            fs::write(stage.path().join("SKILL.md"), b"stage bytes").unwrap();
+            stage
+        };
+        publish_new_directory(create_stage(), &destination).unwrap();
+        assert_eq!(
+            fs::read(destination.join("SKILL.md")).unwrap(),
+            b"stage bytes"
+        );
+        let second = create_stage();
+        fs::write(second.path().join("SKILL.md"), b"different bytes").unwrap();
+        assert!(publish_new_directory(second, &destination).is_err());
+        assert_eq!(
+            fs::read(destination.join("SKILL.md")).unwrap(),
+            b"stage bytes"
+        );
     }
 
     #[test]
