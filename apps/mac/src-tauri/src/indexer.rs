@@ -1488,13 +1488,15 @@ fn collect_session_plan_refs(
     let mut validated = Vec::with_capacity(plan_refs.len());
     for path in plan_refs {
         let checked = if let Ok(relative) = path.strip_prefix(plans_dir) {
-            plans::check_path(&checkout.scope, path).map(|()| checkout.plan_key(tool, relative))
+            plans::check_path(&checkout.scope, path)
+                .and_then(|()| checkout.plan_key(tool, relative))
         } else {
             path.strip_prefix(&native_dir)
                 .map_err(|e| e.to_string())
                 .and_then(|relative| {
-                    plans::check_path(native_parent, path)
-                        .map(|()| format!("{tool}/native/{}", relative.to_string_lossy()))
+                    plans::check_path(native_parent, path)?;
+                    let relative = packages::portable_relative(relative)?;
+                    Ok(format!("{tool}/native/{relative}"))
                 })
         };
         match checked {
