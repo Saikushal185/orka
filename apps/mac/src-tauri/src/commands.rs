@@ -5,7 +5,7 @@ use crate::{
     sync_queue::{Priority, SyncQueue, WORKSPACE},
 };
 use serde_json::{json, Value};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::{
     fs,
