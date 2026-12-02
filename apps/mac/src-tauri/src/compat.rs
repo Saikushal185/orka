@@ -1,8 +1,14 @@
 use crate::db::Result;
 use std::{
     fs::{self, Metadata},
+    io,
     path::Path,
 };
+
+pub(crate) fn lock_is_contended(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || cfg!(windows) && error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
 
 pub fn path_identity(path: &Path, metadata: &Metadata) -> std::io::Result<(u64, u64)> {
     #[cfg(windows)]
@@ -90,4 +96,34 @@ pub fn set_permissions_owner_rw(path: &Path) -> Result<()> {
         let _ = path;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs2::FileExt;
+
+    #[test]
+    fn classifies_native_file_lock_contention() {
+        let lock = tempfile::NamedTempFile::new().unwrap();
+        let first = lock.as_file();
+        let second = lock.reopen().unwrap();
+        FileExt::try_lock_exclusive(first).unwrap();
+
+        for result in [
+            FileExt::try_lock_shared(&second),
+            FileExt::try_lock_exclusive(&second),
+        ] {
+            let error = result.unwrap_err();
+            #[cfg(windows)]
+            assert_eq!(error.raw_os_error(), Some(33));
+            assert!(lock_is_contended(&error), "{error}");
+        }
+
+        FileExt::unlock(first).unwrap();
+        FileExt::try_lock_exclusive(&second).unwrap();
+        assert!(!lock_is_contended(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
 }

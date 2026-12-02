@@ -67,7 +67,7 @@ pub fn daemon_running() -> Result<bool> {
             FileExt::unlock(&lock).map_err(|e| e.to_string())?;
             Ok(false)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
+        Err(e) if crate::compat::lock_is_contended(&e) => Ok(true),
         Err(e) => Err(e.to_string()),
     }
 }
