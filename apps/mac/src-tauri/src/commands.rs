@@ -5,10 +5,11 @@ use crate::{
     sync_queue::{Priority, SyncQueue, WORKSPACE},
 };
 use serde_json::{json, Value};
+#[cfg(not(windows))]
+use std::process::Command;
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, LazyLock, Mutex,

@@ -120,18 +120,27 @@ impl CacheScope {
     }
 
     pub(crate) fn open_blob(&self, hash: &str) -> Result<fs::File> {
-        use std::os::unix::fs::OpenOptionsExt;
         let path = checked_blob_path(&blob_dir(&self.root, &self.origin), hash)?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        if !file
-            .metadata()
-            .map_err(|error| error.to_string())?
-            .is_file()
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(path).map_err(|error| error.to_string())?;
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        if crate::windows_platform::is_reparse_point(&metadata) {
+            return Err("Blob is a reparse point".into());
+        }
+        if !metadata.is_file() {
             return Err("Blob is not a regular file".into());
         }
         Ok(file)
