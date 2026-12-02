@@ -1344,7 +1344,12 @@ fn requested_target(tool: &str, destination: Option<&str>) -> Result<(Tool, Dest
     if tool == Tool::Pi {
         return Err("Choose Codex or Claude".into());
     }
-    let destination = serde_json::from_value(json!(destination.unwrap_or("desktop")))
+    let default_destination = if cfg!(target_os = "linux") {
+        "terminal"
+    } else {
+        "desktop"
+    };
+    let destination = serde_json::from_value(json!(destination.unwrap_or(default_destination)))
         .map_err(|_| "Choose desktop, terminal, warp, or iterm2")?;
     Ok((tool, destination))
 }
@@ -1673,4 +1678,23 @@ fn launch_checked(
     Ok(
         json!({"opened":true,"forked":forked,"nativeId":native_id,"resourceId":target["resourceId"],"instruction":format!("Session opening requested in {}.", tool.label())}),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn omitted_target_uses_the_platform_session_destination() {
+    let expected = if cfg!(target_os = "linux") {
+        Destination::Terminal
+    } else {
+        Destination::Desktop
+    };
+    assert_eq!(
+        requested_target("codex", None).unwrap(),
+        (Tool::Codex, expected),
+    );
+    assert_eq!(
+        requested_target("claude", Some("desktop")).unwrap(),
+        (Tool::Claude, Destination::Desktop),
+    );
+    assert!(requested_target("claude", Some("unknown")).is_err());
 }
