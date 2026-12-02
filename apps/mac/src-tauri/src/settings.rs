@@ -59,6 +59,37 @@ pub async fn settings_command(
         .await
         .map_err(|e| e.to_string())?;
     }
+    if matches!(
+        action.as_str(),
+        "cloud-session-preferences" | "set-cloud-session-preferences"
+    ) {
+        let result = crate::private_cloud::preferences(
+            &action,
+            owner.as_str().ok_or("Sign in first")?,
+            service.as_str().ok_or("Choose a service")?,
+            input.as_ref(),
+        )
+        .await;
+        let current = db::open()?;
+        if db::get(&current, "user")? != owner || db::get(&current, "config")?["apiUrl"] != service
+        {
+            return Err("Account or service changed. Reopen Settings.".into());
+        }
+        return result;
+    }
+    if matches!(
+        action.as_str(),
+        "private-cloud-settings" | "set-private-mcp-access" | "save-all-private-cloud"
+    ) {
+        drop(db);
+        return crate::private_cloud::bulk_command(
+            &action,
+            owner.as_str().ok_or("Sign in first")?,
+            service.as_str().ok_or("Choose a service")?,
+            input.as_ref(),
+        )
+        .await;
+    }
     let path = match action.as_str() {
         "capabilities" => "/v2/projects/capabilities",
         "devices" => "/v2/devices",

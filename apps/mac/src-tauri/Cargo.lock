@@ -3712,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "portable-workspace-mac"
-version = "0.3.27"
+version = "0.3.28"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -3720,6 +3720,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "dirs",
  "ed25519-dalek",
+ "flate2",
  "fs2",
  "ignore",
  "keyring",
