@@ -1842,7 +1842,7 @@ fn scan_source(
         let result = (|| {
             for relative in &instructions {
                 let path = root.join(relative);
-                let rel = relative.to_string_lossy().to_string();
+                let rel = packages::portable_relative(relative)?;
                 let logical = format!("instructions/{rel}");
                 packages::check_existing_directory(
                     &root,
@@ -1914,12 +1914,11 @@ fn scan_source(
                         if e.file_type().is_file()
                             && e.path().extension().is_some_and(|s| s == "md")
                         {
-                            let rel = e
+                            let relative = e
                                 .path()
                                 .strip_prefix(directory)
-                                .map_err(|e| e.to_string())?
-                                .to_string_lossy()
-                                .to_string();
+                                .map_err(|e| e.to_string())?;
+                            let rel = packages::portable_relative(relative)?;
                             let logical = format!("claude/{rel}");
                             if let Some(path) = claimed_names.get(logical.as_str()) {
                                 if *path != e.path() {
@@ -2429,8 +2428,8 @@ fn scan_source(
                 let relative = entry
                     .path()
                     .strip_prefix(&directory)
-                    .map_err(|e| e.to_string())?
-                    .to_string_lossy();
+                    .map_err(|e| e.to_string())?;
+                let relative = packages::portable_relative(relative)?;
                 let logical = format!("{source}/files/{relative}");
                 report_file(entry.path())?;
                 if let Err(err) = collect_plan_file(
