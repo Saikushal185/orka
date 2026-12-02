@@ -334,7 +334,12 @@ fn app_installed(destination: Destination, tool: Tool) -> bool {
             .URLForApplicationWithBundleIdentifier(&NSString::from_str(destination.bundle(tool)))
             .is_some()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = tool;
+        destination == Destination::Terminal && crate::linux_platform::terminal::available()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (destination, tool);
         false
@@ -1005,8 +1010,12 @@ fn terminal_command(
     match intent {
         LaunchIntent::PiSession { lock, .. } => {
             let script_arg = if claim.is_some() { " \"$0\"" } else { "" };
+            #[cfg(target_os = "linux")]
+            let lock_command = "/usr/bin/flock -n --";
+            #[cfg(not(target_os = "linux"))]
+            let lock_command = "/usr/bin/lockf -k -t 0";
             format!(
-                "exec /usr/bin/lockf -k -t 0 {} /bin/sh -eu -c {}{script_arg}",
+                "exec {lock_command} {} /bin/sh -eu -c {}{script_arg}",
                 shell_quote(&lock.to_string_lossy()),
                 shell_quote(&command)
             )
@@ -1220,12 +1229,21 @@ fn launch_terminal(
         private_file(&script, content.as_bytes(), 0o700)?;
         script_created = true;
         match destination {
-            Destination::Terminal => checked(
-                Command::new("/usr/bin/open")
-                    .args(["-b", destination.bundle(tool)])
-                    .arg(&script),
-                "Terminal",
-            ),
+            Destination::Terminal => {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::linux_platform::terminal::open(&script, root)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    checked(
+                        Command::new("/usr/bin/open")
+                            .args(["-b", destination.bundle(tool)])
+                            .arg(&script),
+                        "Terminal",
+                    )
+                }
+            }
             Destination::Iterm2 => {
                 let mut url = reqwest::Url::parse("iterm2:/command").map_err(|e| e.to_string())?;
                 url.query_pairs_mut()
