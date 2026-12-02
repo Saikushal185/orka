@@ -1,11 +1,11 @@
-name: Windows ARM64 cross-package for guest verification
+name: Windows package for guest verification
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   package:
-    runs-on: windows-2025
+    runs-on: windows-11-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -17,24 +17,14 @@ jobs:
           node-version-file: .node-version
           cache: npm
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
-        with:
-          targets: aarch64-pc-windows-msvc
       - run: npm ci
-      - shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
-          if (-not $installation) { throw "ARM64 toolchain was unavailable" }
-          $developerShell = Join-Path $installation 'Common7\Tools\VsDevCmd.bat'
-          $command = 'call "{0}" -arch=arm64 -host_arch=amd64 && npm run tauri -w @portable/mac -- build --ci --debug --target aarch64-pc-windows-msvc --bundles nsis' -f $developerShell
-          cmd.exe /d /c $command
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: npm run tauri -w @portable/mac -- build --ci --debug --bundles nsis
       - name: Encrypt package for the verification host
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          installers=(apps/mac/src-tauri/target/aarch64-pc-windows-msvc/debug/bundle/nsis/*.exe)
+          installers=(apps/mac/src-tauri/target/debug/bundle/nsis/*.exe)
           test "${#installers[@]}" -eq 1
           seal_dir="$(mktemp -d .windows-transport.XXXXXX)"
           trap 'rm -rf "$seal_dir"' EXIT
@@ -50,7 +40,7 @@ jobs:
           sha256sum "${installers[0]}" | cut -d' ' -f1 > package-transport/SHA256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: encrypted-windows-arm64-cross-package
+          name: encrypted-windows-arm64-package
           path: package-transport/
           retention-days: 1
           if-no-files-found: error
