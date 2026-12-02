@@ -36,7 +36,7 @@ jobs:
           shopt -s nullglob
           installers=(apps/mac/src-tauri/target/aarch64-pc-windows-msvc/debug/bundle/nsis/*.exe)
           test "${#installers[@]}" -eq 1
-          seal_dir="$(mktemp -d)"
+          seal_dir="$(mktemp -d .windows-transport.XXXXXX)"
           trap 'rm -rf "$seal_dir"' EXIT
           mkdir -p package-transport
           printf '%s' 'LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUEwQk12bjJ6bzJ3eWl0QUh6OGVOZgorUmN3cGc3djhWejZxdjVCRE50L3JFQzVibDFOWWhJLzVCbFhNWjRtcE1ZcGRtUncvcE1nMzV4S2pyd0lDOTV4ClE1M2I1ZGFVQ3pSZGxrLzY2OXJuUFpHeWJtcUVUR25UQmpxekM3d2grMjVSMzF5ZWJRUEd5dnB5K1VRcmNMcXAKM3VXSDRvY1pRVUpLa081V0xOU2E0cWdsYnJhM3RwSlJ4NU90QzdnTDNWenF3eW5FLzg0QmVaVTNvcDNBMlJNRApQdDFPbmZDczJxVWRUSjJseEtEWUk5ZDlscFlqWFlRZmIreW1kZHh5cFdteW1RVkVRYVV5NHNjczhRVlo4aW5pCmRSZ0FhcnZzTFE1NjVtQjU4dFl4Vkw3YjhVMUM3bWlScnkzcDgrQ1RxVjZIWGdYOVNoSEhXVzZremRjNHh3STUKaStaNXFaNkJzNnlvY3JnWmJiaEVKZEtEckhpUWpzazNEbGF0aFBZR3ErTllYdEFrQU8vbHZQV1hlYjJQWHROYwpaV2g5Ty81bm9jdmNMN3l6SG5Gd2NYOUZmNzFxRHRvRlVmc2gzMU1HS3dyREcvUXlXdXQrMm9EMmY0T2pURlFjCnRWMUFnR0dCUHBzT0szb3RubjB0cmF1ck1JdWRpUU5jT1VYbHQxZlNVbTBWQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg==' | base64 -d > "$seal_dir/recipient.pem"
