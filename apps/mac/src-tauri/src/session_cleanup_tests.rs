@@ -2,12 +2,12 @@ use super::{blob_hash, candidate, inspect, lock_for_apply, open_lock, RUNTIME_LO
 use crate::{db, native};
 use fs2::FileExt;
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
 };
-#[cfg(unix)]
-use std::os::unix::fs::symlink;
 use uuid::Uuid;
 
 fn transcript(tool: &str, text: &str) -> Vec<u8> {

@@ -9,24 +9,24 @@ import {
   XIcon,
 } from "lucide-react";
 import { useCallback, useState } from "react";
-import { invoke } from "../product-command.js";
+import { invoke } from "../platform/product-command.js";
 import {
   ItemContextMenu,
   ItemMenuButton,
   type ItemMenuAction,
-} from "../item-menu.js";
-import { RepositoryConnections } from "../repository-connections.js";
-import { CopyLinkButton } from "../copy-link-button.js";
+} from "../ui/item-menu.js";
+import { RepositoryConnections } from "../projects/repository-connections.js";
+import { CopyLinkButton } from "../ui/copy-link-button.js";
 import type { Project, Snapshot } from "../../types.js";
-import { Button } from "../button.js";
-import { Icon } from "../icon.js";
-import { IconButton } from "../icon-button.js";
-import { TextField } from "../text-field.js";
-import { useConnectProject } from "../use-project-setup.js";
-import { activeSources } from "../project-sources.js";
-import { SourceSyncButton } from "../source-sync-button.js";
+import { Button } from "../ui/button.js";
+import { Icon } from "../ui/icon.js";
+import { IconButton } from "../ui/icon-button.js";
+import { TextField } from "../ui/text-field.js";
+import { useConnectProject } from "../projects/use-project-setup.js";
+import { activeSources } from "../projects/project-sources.js";
+import { SourceSyncButton } from "../projects/source-sync-button.js";
 import { useSettingsQuery } from "./use-settings-query.js";
-import { useToastNotice } from "../toasts.js";
+import { useToastNotice } from "../ui/toasts.js";
 import { CodexTrustNotices } from "./codex-trust-notices.js";
 
 export function SettingsGeneral({
@@ -145,7 +145,7 @@ export function SettingsFolder({
     : [
         {
           id: "",
-          name: project.path?.split("/").filter(Boolean).at(-1) ?? project.name,
+          name: project.path?.split("/").filter(Boolean).pop() ?? project.name,
           path: project.path,
           folderState: project.folderState,
         },
@@ -168,7 +168,7 @@ export function SettingsFolder({
           });
           return connected;
         }}
-        renderLocalFolders={(enabled, onLink) => (
+        renderLocalFolders={(enabled, onLink, onRecover) => (
           <div
             className={
               enabled
@@ -182,29 +182,38 @@ export function SettingsFolder({
                 const folderState = source.path
                   ? (source.folderState ?? "connected")
                   : "locate";
-                // Legacy single-folder projects have no per-source count.
                 const pending = source.queuedChanges ?? queued;
                 const connect = () =>
-                  source.id
-                    ? void run(() =>
-                        connectProject(
-                          project.id,
-                          source.id,
-                          source.path ?? undefined,
-                        ),
-                      )
-                    : onConnect();
+                  onRecover && source.id && source.remoteKey
+                    ? onRecover(source)
+                    : source.id
+                      ? void run(() =>
+                          connectProject(
+                            project.id,
+                            source.id,
+                            source.path ?? undefined,
+                          ),
+                        )
+                      : onConnect();
                 const actions: ItemMenuAction[] = [];
+                const conflict = folderState === "repository-conflict";
                 const canLocate =
-                  folderState === "locate" || folderState === "reconnect";
+                  (conflict && Boolean(onRecover)) ||
+                  folderState === "locate" ||
+                  folderState === "reconnect";
+                const connectLabel = conflict
+                  ? "Repair connection"
+                  : folderState === "locate"
+                    ? "Locate Folder"
+                    : "Reconnect";
                 if (canLocate)
                   actions.push({
                     id: "connect",
                     icon: FolderSearchIcon,
                     label:
-                      folderState === "locate"
-                        ? "Locate Folder"
-                        : "Reconnect folder",
+                      folderState === "reconnect"
+                        ? "Reconnect folder"
+                        : connectLabel,
                     disabled: busy,
                     onSelect: connect,
                   });
@@ -304,20 +313,28 @@ export function SettingsFolder({
                           icon={FolderIcon}
                           className="settings-folder-icon"
                         />
-                        <span
-                          className="settings-folder-name"
-                          title={source.path ?? undefined}
+                        <div
+                          className={
+                            conflict && onRecover
+                              ? "settings-folder-repair-identity"
+                              : "contents"
+                          }
                         >
-                          {source.name}
-                        </span>
-                        {folderState === "repository-conflict" && (
                           <span
-                            className="settings-folder-hint"
-                            title="This folder does not match the project's saved Git repository. A project owner can use Reset Git repository."
+                            className="settings-folder-name"
+                            title={source.path ?? undefined}
                           >
-                            Sync paused · Git repository mismatch
+                            {source.name}
                           </span>
-                        )}
+                          {conflict && (
+                            <span
+                              className="settings-folder-hint"
+                              title="This folder needs to be verified against the project's saved repository."
+                            >
+                              Sync paused · Git repository mismatch
+                            </span>
+                          )}
+                        </div>
                         {source.path && source.gitRepository === false && (
                           <span
                             className="settings-folder-hint"
@@ -358,12 +375,14 @@ export function SettingsFolder({
                                 : undefined
                             }
                             disabled={busy}
-                            aria-label={`${folderState === "locate" ? "Locate Folder for" : "Reconnect"} ${source.name}${folderState === "locate" ? "" : " folder"}`}
+                            aria-label={
+                              conflict
+                                ? `Repair connection for ${source.name}`
+                                : `${folderState === "locate" ? "Locate Folder for" : "Reconnect"} ${source.name}${folderState === "locate" ? "" : " folder"}`
+                            }
                             onClick={connect}
                           >
-                            {folderState === "locate"
-                              ? "Locate Folder"
-                              : "Reconnect"}
+                            {connectLabel}
                           </Button>
                         )}
                         {source.id ? (

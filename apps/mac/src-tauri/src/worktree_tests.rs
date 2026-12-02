@@ -1,7 +1,7 @@
 use super::*;
 use crate::{worktree_integration, worktrees::Resolver};
 
-fn git(root: &Path, args: &[&str]) -> String {
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let result = std::process::Command::new("/usr/bin/git")
         .current_dir(root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -23,7 +23,7 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(result.stdout).unwrap()
 }
 
-fn init(root: &Path) {
+pub(super) fn init(root: &Path) {
     git(root, &["init", "-q"]);
     for name in ["app", "docs"] {
         fs::create_dir(root.join(name)).unwrap();
@@ -33,7 +33,7 @@ fn init(root: &Path) {
     git(root, &["commit", "-qm", "fixture"]);
 }
 
-fn worktree(root: &Path, path: &Path) {
+pub(super) fn worktree(root: &Path, path: &Path) {
     git(root, &["worktree", "add", "-qd", path.to_str().unwrap()]);
 }
 
@@ -56,7 +56,6 @@ fn set_project(f: &Fixture, project: &Value) {
 #[tokio::test]
 async fn watcher_installs_hooks_for_first_worktree_and_coalesces_a_burst() {
     use std::time::Duration;
-    // macOS excludes its per-user temporary directory from FSEvents.
     let f = Fixture::with_home(tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap());
     init(&f.root);
     let home = crate::worktrees::home().unwrap();
@@ -73,8 +72,6 @@ async fn watcher_installs_hooks_for_first_worktree_and_coalesces_a_burst() {
     for tree in &trees {
         worktree(&f.root, tree);
     }
-    // FSEvents latency on shared CI runners can exceed a second, so wait on
-    // events with a generous bound. Any pass before the 60s poll is event-driven.
     let count = tokio::time::timeout(Duration::from_secs(20), async {
         let mut count = 0;
         loop {
@@ -90,7 +87,6 @@ async fn watcher_installs_hooks_for_first_worktree_and_coalesces_a_burst() {
     })
     .await
     .expect("hooks should arrive through watcher events before the fallback poll");
-    // The four registrations coalesce into a handful of passes, not one per event.
     assert!(count <= 4, "expected coalesced passes, got {count}");
     for tree in trees {
         assert!(git(&tree, &["status", "--porcelain"]).is_empty());
@@ -192,7 +188,31 @@ fn claude_launch_hook_checks_scope_and_delivers_once_with_the_file_hook() {
             .unwrap()
             .ends_with(&format!(" --orka-claude-worktree-hook {scope}"))
     );
+    assert_eq!(manifest["hooks"]["SessionStart"][0]["matcher"], "resume");
     assert_eq!(fs::read_to_string(&settings).unwrap(), user_settings);
+
+    let decision_id = uuid::Uuid::new_v4().to_string();
+    let text =
+        crate::memory_context::format_decision("Keep the retry bound", "Avoid replay storms");
+    let memory = json!({
+        "resourceId":decision_id,"kind":"memory","source":"shared","deleted":false,"revision":1,
+        "logicalPath":"knowledge/decision.md","files":[{"hash":db::blob(text.as_bytes()).unwrap()}]
+    });
+    db::upsert(
+        &f.db,
+        "resources",
+        &decision_id,
+        f.project["id"].as_str().unwrap(),
+        &memory,
+    )
+    .unwrap();
+    let resumed = uuid::Uuid::new_v4().to_string();
+    let event =
+        json!({"cwd":tree,"session_id":resumed,"hook_event_name":"SessionStart","source":"resume"});
+    assert!(native::claude_worktree_hook(&scope, event)
+        .unwrap()
+        .to_string()
+        .contains("Avoid replay storms"));
 
     let id = uuid::Uuid::new_v4().to_string();
     let event = json!({"cwd":tree,"session_id":id,"hook_event_name":"UserPromptSubmit"});
@@ -293,7 +313,6 @@ fn worktree_routes_to_the_most_specific_equivalent_source() {
     worktree(&unrelated, &unrelated_tree);
     assert!(resolver.resolve(&unrelated_tree).is_none());
 
-    // A copied .git pointer does not turn a folder into a registered checkout.
     let copied = f.root.join(".claude/worktrees/copied");
     write(&copied.join(".git"), fs::read(nested.join(".git")).unwrap());
     assert!(resolver.resolve(&copied).is_none());
@@ -477,6 +496,9 @@ fn bare_worktree_is_not_inherited_and_submodule_is_its_own_repository() {
 fn delivery_preserves_user_files_and_only_removes_owned_artifacts() {
     let f = Fixture::new();
     init(&f.root);
+    let mut project = f.project.clone();
+    project["sharing"] = json!({"skill":false});
+    set_project(&f, &project);
     let home = crate::worktrees::home().unwrap();
     let first = f.root.join(".claude/worktrees/first");
     let second = home.join(".t3/worktrees/second");
@@ -542,7 +564,7 @@ fn delivery_preserves_user_files_and_only_removes_owned_artifacts() {
             moved.to_str().unwrap(),
         ],
     );
-    fs::remove_dir_all(&first).unwrap(); // stale entry still on disk
+    fs::remove_dir_all(&first).unwrap();
     assert!(reconcile().is_err());
     assert!(!first.exists());
     git(&f.root, &["worktree", "prune", "--expire=now"]);
@@ -588,6 +610,25 @@ fn worktree_skill_copies_update_source_modes_and_preserve_local_mode_edits() {
     set_mode(&source, 0o610);
     reconcile().unwrap();
     assert_eq!(executable_mode(&copy), 0o100);
+
+    let mut project = f.project.clone();
+    project["sharing"] = json!({"skill":false});
+    set_project(&f, &project);
+    let invalid = f.root.join(".claude/skills/invalid");
+    write(&invalid.join("SKILL.md"), "# Invalid fixture");
+    fs::File::create(invalid.join("large.txt"))
+        .unwrap()
+        .set_len(1_000_001)
+        .unwrap();
+    let new_tree = crate::worktrees::home().unwrap().join("skill-recovery");
+    worktree(&f.root, &new_tree);
+    assert!(reconcile().unwrap_err().contains("too large"));
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "#!/bin/sh\n");
+    assert!(new_tree.join(".codex/hooks.json").is_file());
+    assert!(!new_tree.join(relative).exists());
+    fs::remove_dir_all(invalid).unwrap();
+    reconcile().unwrap();
+    assert!(new_tree.join(relative).is_file());
 
     set_mode(&copy, 0o710);
     fs::write(&source, "#!/bin/sh\necho updated\n").unwrap();

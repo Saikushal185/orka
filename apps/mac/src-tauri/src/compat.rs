@@ -1,8 +1,8 @@
+use crate::db::Result;
 use std::{
     fs::{self, Metadata},
     path::Path,
 };
-use crate::db::Result;
 
 pub fn meta_dev(meta: &Metadata) -> u64 {
     #[cfg(unix)]

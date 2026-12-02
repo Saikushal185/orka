@@ -82,7 +82,9 @@ pub(crate) fn project_state(db: &rusqlite::Connection, project: &Value) -> Resul
 
 fn recover(db: &rusqlite::Connection, project: &Value, resource: &Value) -> Result<bool> {
     let id = resource["resourceId"].as_str().ok_or("Missing resource")?;
-    if !crate::projects::sharing_allowed(project, resource["kind"].as_str().unwrap_or("")) {
+    if !sync::local_sync_kind(resource["kind"].as_str().unwrap_or(""))
+        || resource["access"]["mode"] == "hidden"
+    {
         return Ok(false);
     }
     let mut b = binding(db, resource, indexer::binding(db, id)?)?;
@@ -213,8 +215,6 @@ pub fn deletion_complete(resource: &Value, binding: &Value) -> Result<bool> {
     if resource["deleted"] != true {
         return Ok(false);
     }
-    // A Pi session belongs to Pi. Orka only ever had a shared snapshot of it,
-    // so acknowledging the deletion is complete without touching native files.
     if resource["kind"] == "session" && resource["source"] == "pi" {
         return Ok(true);
     }

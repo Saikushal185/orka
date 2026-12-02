@@ -6,17 +6,21 @@ import type {
   ProjectResource,
   Snapshot,
 } from "../apps/mac/src/types.js";
-import { projectAttention } from "../apps/mac/src/components/sync-attention.js";
+import {
+  accountIssues,
+  projectAttention,
+  workspaceAttention,
+} from "../apps/mac/src/components/sync/sync-attention.js";
 import {
   applyPageFilters,
   defaultIndexFilters,
   indexPages,
-} from "../apps/mac/src/components/index-pages.js";
+} from "../apps/mac/src/components/library/index-pages.js";
 import {
   skillBinding,
   skillReviewState,
-} from "../apps/mac/src/components/skill-review-state.js";
-import { skillStatus } from "../apps/mac/src/components/skill-status.js";
+} from "../apps/mac/src/components/skills/skill-review-state.js";
+import { skillStatus } from "../apps/mac/src/components/skills/skill-status.js";
 
 const resource = {
   resourceId: "skill",
@@ -140,14 +144,11 @@ await test("foreign project operations and their last-error copy do not leak int
     outbox: [{ id: "upload", project: "two", resourceId: "other", error }],
     sync: { online: true, error },
   });
-  const selected = projectAttention(state, "one");
-  assert.equal(selected.items.length, 0);
-  assert.equal(selected.outbox.length, 0);
-  assert.equal(selected.accountError, undefined);
+  assert.equal(projectAttention(state, "one").items.length, 0);
   assert.equal(projectAttention(state, "two").items.length, 1);
 });
 
-await test("distinct project errors and genuine account connectivity remain available", () => {
+await test("distinct project errors stay separate and unattributed history is an account issue", () => {
   const state = snapshot({
     errors: [
       { source: "one:folder-a", error: "Folder unavailable" },
@@ -157,12 +158,9 @@ await test("distinct project errors and genuine account connectivity remain avai
         error: "Transcript cannot be read",
       },
     ],
-    sync: { online: false, error: "Service unavailable" },
   });
-  const selected = projectAttention(state, "one");
-  assert.equal(selected.items.length, 2);
-  assert.equal(selected.accountError, "Service unavailable");
-  assert.deepEqual(selected.accountIssues, [
+  assert.equal(projectAttention(state, "one").items.length, 2);
+  assert.deepEqual(accountIssues(state), [
     {
       source: "history:unattributed:session.jsonl",
       error: "Transcript cannot be read",
@@ -179,13 +177,9 @@ await test("newer publication does not hide a still-unresolved local snapshot", 
     "one",
   );
   assert.equal(selected.items[0].draft?.id, "unresolved");
-  assert.deepEqual(
-    selected.historyDrafts.map((d) => d.id),
-    ["published"],
-  );
 });
 
-await test("newest actionable capture is one review while older and archived bytes stay in history", () => {
+await test("newest actionable capture is one review", () => {
   const saved = {
     ...draft("older"),
     resource: {
@@ -206,14 +200,9 @@ await test("newest actionable capture is one review while older and archived byt
   );
   assert.equal(selected.items.length, 1);
   assert.equal(selected.items[0].draft?.id, "newer");
-  assert.deepEqual(
-    selected.historyDrafts.map((d) => d.id),
-    ["older", "archived"],
-  );
-  assert.equal(selected.historyDrafts[0].resource.files[0].hash, "old-bytes");
 });
 
-await test("session conflicts stay actionable while copy activity is history", () => {
+await test("session conflicts stay actionable", () => {
   const session = {
     ...resource,
     resourceId: "session",
@@ -253,7 +242,6 @@ await test("session conflicts stay actionable while copy activity is history", (
   const selected = projectAttention(state, "one");
   assert.equal(selected.items.length, 1);
   assert.deepEqual(selected.items[0].conflicts, [conflict]);
-  assert.equal(selected.activity.length, 1);
 });
 
 await test("detached bindings with no resource do not invent review targets", () => {
@@ -748,4 +736,163 @@ await test("plan aliases preserve unknown providers, mismatched scopes, referenc
   );
   assert.equal(ambiguous.items.length, 1);
   assert.equal(ambiguous.items[0].resourceId, undefined);
+});
+
+await test("workspace attention preserves per-project associations across native record types", () => {
+  const skill = { ...resource, sourceId: "repo", logicalPath: "writing" };
+  const foreign = { ...skill, projectId: "two", resourceId: "other-skill" };
+  const localDraft = {
+    ...draft("draft-only"),
+    projectId: "two",
+    resource: { ...foreign, resourceId: "draft-skill" },
+  };
+  const state = snapshot({
+    projects: ["one", "two", "empty"].map((id) => ({
+      id,
+      name: id,
+      role: "owner",
+    })),
+    resources: [skill, foreign],
+    drafts: [localDraft],
+    reviewRequests: [
+      request("request", "pending", true),
+      {
+        ...request("waiting", "pending", false),
+        projectId: "two",
+        resourceId: foreign.resourceId,
+      },
+    ],
+    bindings: [
+      {
+        projectId: "two",
+        resourceId: foreign.resourceId,
+        installationState: "locally_modified",
+      },
+    ],
+    conflicts: [
+      {
+        id: "conflict",
+        resourceId: foreign.resourceId,
+        revision: 4,
+        author: "author",
+        deviceId: "device",
+        candidate: foreign,
+      },
+    ],
+    outbox: [
+      {
+        id: "failed-upload",
+        project: "two",
+        resourceId: foreign.resourceId,
+        error: "503: Busy",
+      },
+    ],
+    errors: [
+      {
+        source: "one:source:repo:scan:skills/writing",
+        error: "First project's skill",
+      },
+      {
+        source: "two:repo:scan:skills/writing",
+        error: "Second project's skill",
+      },
+      { source: "draft-skill", error: "Unpublished draft" },
+      { source: "two:publish:failed-upload", error: "Upload alias" },
+      { source: "two:installation:other-skill", error: "Installation alias" },
+      { source: "one", error: "Project issue" },
+      { source: "other-skill", error: "Resource error" },
+      { source: "detached:scan:skills/writing", error: "Inactive project" },
+      { source: "history:unattributed:file", error: "Account issue" },
+    ],
+  });
+  const all = workspaceAttention(state);
+  for (const { project, resources, outbox, ...attention } of all) {
+    assert.deepEqual(attention, projectAttention(state, project.id));
+    assert.deepEqual(
+      resources,
+      state.resources.filter((resource) => resource.projectId === project.id),
+    );
+    assert.deepEqual(
+      outbox,
+      state.outbox.filter((upload) => upload.project === project.id),
+    );
+  }
+  assert.equal(all.length, 3);
+  assert.deepEqual(
+    all[0].items.map((item) => item.key),
+    ["skill", "issue:one"],
+  );
+  assert.deepEqual(
+    all[1].items.map((item) => item.key),
+    ["other-skill", "draft-skill", "issue:two:repo:scan:skills/writing"],
+  );
+  assert.equal(all[2].items.length, 0);
+});
+
+await test("absolute scan errors index binding paths once and keep ambiguous resource IDs separate", () => {
+  const resources = Array.from({ length: 120 }, (_, index) => ({
+    ...resource,
+    resourceId: index === 0 ? "/synthetic/exact.jsonl" : "id-" + index,
+    kind: "session" as const,
+    sourceId: "source-a",
+  }));
+  let pathReads = 0;
+  const bindings = resources.map(({ resourceId }, index) => ({
+    projectId: "one",
+    resourceId,
+    get paths() {
+      pathReads++;
+      return [
+        index === 1
+          ? "/synthetic/exact.jsonl"
+          : "/synthetic/" + index + ".jsonl",
+      ];
+    },
+  }));
+  const errors = [
+    {
+      source: "one:source-a:scan:/synthetic/missing.jsonl",
+      error: "Unindexed file",
+    },
+    { source: "one:source-a:scan:/synthetic/119.jsonl", error: "Indexed file" },
+    {
+      source: "one:source-a:scan:/synthetic/exact.jsonl",
+      error: "Path and resource ID conflict",
+    },
+  ];
+  const result = projectAttention(
+    snapshot({ resources, bindings, errors }),
+    "one",
+  );
+  assert.deepEqual(
+    result.items.map((item) => item.resourceId),
+    [undefined, "id-119", undefined],
+  );
+  assert.equal(pathReads, bindings.length);
+});
+
+await test("quiet skill alternatives stay outside attention without hiding an explicit proposal", () => {
+  const retained = draft("retain", "retained", "2026-12-01T10:00:00Z");
+  const state = snapshot({
+    bindings: [
+      {
+        resourceId: resource.resourceId,
+        projectId: "one",
+        installationState: "retained",
+        skillReviewFingerprint: "fingerprint",
+      },
+    ],
+    drafts: [retained],
+  });
+  assert.deepEqual(projectAttention(state, "one").items, []);
+  const review = skillReviewState(resource, state, { governed: true });
+  assert.equal(review.incoming, false);
+  assert.equal(review.outgoing, false);
+  state.drafts!.push(draft("explicit", "proposed", "2026-11-30T10:00:00Z"));
+  assert.equal(
+    skillReviewState(resource, state, { governed: true }).pending,
+    true,
+  );
+  state.reviewRequests = [request("explicit", "pending", true)];
+  assert.equal(projectAttention(state, "one").items.length, 1);
 });

@@ -36,6 +36,112 @@ fn folder_identity_preserves_directory_moves_and_rejects_replacements() {
 }
 
 #[test]
+fn moving_a_verified_source_preserves_its_queue_and_prefers_identity_over_folder_name() {
+    use crate::onboarding::discovery::key_for_remote;
+
+    let f = Fixture::new();
+    let origin = "https://github.com/example/repository.git";
+    let other = "https://github.com/example/other.git";
+    let renamed = f.root.parent().unwrap().join("other");
+    for root in [&f.root, &renamed] {
+        fs::create_dir_all(root).unwrap();
+        for args in [vec!["init", "-q"], vec!["remote", "add", "origin", origin]] {
+            assert!(std::process::Command::new("/usr/bin/git")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
+    let mut project = f.project.clone();
+    project["path"] = Value::Null;
+    let source = Uuid::new_v4().to_string();
+    project["sources"] = json!([
+        {"id":source,"name":"repository","path":f.root,"remoteKey":key_for_remote(origin).unwrap(),
+         "folderIdentity":indexer::folder_identity(&f.root).unwrap()},
+        {"id":Uuid::new_v4().to_string(),"name":"other","remoteKey":key_for_remote(other).unwrap()}
+    ]);
+    let project_id = project["id"].as_str().unwrap();
+    db::upsert(&f.db, "projects", project_id, project_id, &project).unwrap();
+    let queued = json!({
+        "id":Uuid::new_v4().to_string(),"projectId":project_id,
+        "resource":{"resourceId":Uuid::new_v4().to_string(),"sourceId":source}
+    });
+    f.db.execute(
+        "INSERT INTO outbox VALUES(?,?,?,?,NULL)",
+        rusqlite::params![
+            queued["id"].as_str(),
+            project_id,
+            "/v2/sync/push",
+            queued.to_string()
+        ],
+    )
+    .unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(sources::connect_project_sources(
+            project_id.into(),
+            vec![renamed.to_string_lossy().into()],
+            None,
+        ))
+        .unwrap();
+    let repaired = crate::governance::project(&f.db, project_id).unwrap();
+    assert_eq!(
+        repaired["sources"][0]["path"],
+        fs::canonicalize(renamed).unwrap().to_str().unwrap()
+    );
+    assert_eq!(repaired["sources"][0]["id"], source);
+    assert!(repaired["sources"][1]["path"].is_null());
+    assert_eq!(f.outbox(), vec![queued]);
+}
+
+#[test]
+fn provider_verified_checkout_stops_sync_when_its_verified_remote_changes() {
+    use crate::onboarding::discovery::{github_checkout_identity, key_for_remote, remote_keys};
+    use crate::repositories::recovery;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let config = root.join(".git/config");
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(
+        &config,
+        "[remote \"origin\"]\n  url = https://github.com/example/old.git\n",
+    )
+    .unwrap();
+    let mut source = json!({
+        "path":root,"folderIdentity":indexer::folder_identity(root).unwrap(),
+        "remoteKey":key_for_remote("https://github.com/example/repo.git").unwrap(),
+        "repository":{"id":"42","cloneUrl":"https://github.com/example/repo.git","revision":1},
+        "repositoryRevision":1
+    });
+    let mut reply = json!({
+        "checkoutRemote":"example/old","bindingRevision":1,
+        "repository":{"id":"84","cloneUrl":"https://github.com/example/repo.git"}
+    });
+    let keys = remote_keys(root).unwrap();
+    let git = github_checkout_identity(root).unwrap();
+    assert!(recovery::apply_verified(&mut source, &reply, &keys, root, &git).is_err());
+    reply["repository"]["id"] = json!("42");
+    reply["remoteKey"] = json!("");
+    recovery::apply_verified(&mut source, &reply, &keys, root, &git).unwrap();
+    assert!(source["remoteKey"].is_null());
+    assert_eq!(sources::source_folder_state(&source), "connected");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        "[remote \"origin\"]\n  url = https://github.com/example/unrelated.git\n",
+    )
+    .unwrap();
+    assert_eq!(sources::source_folder_state(&source), "repository-conflict");
+    fs::rename(root.join(".git"), root.join(".git-original")).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(&config, original).unwrap();
+    assert_eq!(sources::source_folder_state(&source), "repository-conflict");
+}
+
+#[test]
 fn catalog_upgrades_verified_legacy_identities_without_trusting_changed_devices() {
     use std::os::unix::fs::MetadataExt;
     let f = Fixture::new();
@@ -277,6 +383,7 @@ fn removed_sources_disconnect_without_deleting_files_or_shared_history() {
         Some(source_id.into()),
         None,
         None,
+        sources::FirstSync::AfterDelay,
     ));
     assert!(result.unwrap_err().contains("removed from the project"));
 }
@@ -605,11 +712,9 @@ fn only_a_folders_own_or_unattributed_uploads_block_disconnecting_it() {
         .unwrap();
     };
     assert_eq!(sources::queued_for_source(&f.db, id, desktop).unwrap(), 0);
-    // A change to the other folder never blocks this one.
     queue(json!({"resource":{"sourceId":backend}}));
     assert_eq!(sources::queued_for_source(&f.db, id, desktop).unwrap(), 0);
     assert_eq!(sources::queued_for_source(&f.db, id, backend).unwrap(), 1);
-    // Ownership through the indexed resource counts.
     let resource = Uuid::new_v4().to_string();
     f.db.execute(
         "INSERT INTO resources VALUES(?,?,?)",
@@ -618,7 +723,6 @@ fn only_a_folders_own_or_unattributed_uploads_block_disconnecting_it() {
     .unwrap();
     queue(json!({"resourceId":resource}));
     assert_eq!(sources::queued_for_source(&f.db, id, desktop).unwrap(), 1);
-    // A change whose folder is unknown blocks every folder rather than being stranded.
     queue(json!({"kind":"memory"}));
     assert_eq!(sources::queued_for_source(&f.db, id, desktop).unwrap(), 2);
     assert_eq!(sources::queued_for_source(&f.db, id, backend).unwrap(), 2);
@@ -651,7 +755,6 @@ fn a_newly_connected_folder_waits_before_sync_scans_or_writes_into_it() {
     )
     .unwrap();
 
-    // Sync sees only the folder that is not waiting.
     let (view, earliest) = sources::without_waiting(&f.db, &project).unwrap();
     assert_eq!(earliest, Some(at));
     assert!(view["sources"][0]["path"].is_null());
@@ -666,18 +769,15 @@ fn a_newly_connected_folder_waits_before_sync_scans_or_writes_into_it() {
         1
     );
     assert_eq!(sources::sync_after(&f.db, id, backend).unwrap(), None);
-    // Permission refresh reloads its own project and must also honor the delay.
     crate::governance::reset(&f.db, id, &json!([])).unwrap();
     assert!(waiting_index.exists());
     assert!(!ready_index.exists());
 
-    // The queue shows the held-back job as scheduled, not as a retry.
     SyncQueue::request_at(&f.db, id, Priority::User, "new folder", at).unwrap();
     let states = SyncQueue::states(&f.db, now).unwrap();
     assert_eq!(states[0]["state"], "scheduled");
     assert!(states[0]["notBefore"].is_string());
 
-    // An in-flight pass still holds writes and uploads after Sync now.
     sources::clear_sync_after(&f.db, id, desktop).unwrap();
     assert!(sources::paused_upload_sources(&view).contains(desktop));
     let (view, earliest) = sources::without_waiting(&f.db, &project).unwrap();
@@ -686,7 +786,6 @@ fn a_newly_connected_folder_waits_before_sync_scans_or_writes_into_it() {
     crate::governance::reset(&f.db, id, &json!([])).unwrap();
     assert!(!waiting_index.exists());
 
-    // An elapsed wait no longer holds the folder back.
     db::set(
         &f.db,
         &format!("source-sync-after:{id}:{desktop}"),
@@ -694,6 +793,169 @@ fn a_newly_connected_folder_waits_before_sync_scans_or_writes_into_it() {
     )
     .unwrap();
     assert_eq!(sources::without_waiting(&f.db, &project).unwrap().1, None);
+}
+
+#[test]
+fn a_folder_reviewed_in_setup_syncs_now_and_others_wait() {
+    use crate::sync_queue::SyncQueue;
+    for first_sync in [sources::FirstSync::Now, sources::FirstSync::AfterDelay] {
+        let f = Fixture::new();
+        let mut project = f.project.clone();
+        let id = project["id"].as_str().unwrap().to_owned();
+        let source_id = Uuid::new_v4().to_string();
+        let other_source = Uuid::new_v4().to_string();
+        let other_folder = f.root.with_file_name("other");
+        fs::create_dir(&other_folder).unwrap();
+        project["path"] = Value::Null;
+        project["sources"] = json!([
+            {"id":source_id,"name":"project","path":null},
+            {"id":other_source,"name":"other","path":other_folder}
+        ]);
+        db::upsert(&f.db, "projects", &id, &id, &project).unwrap();
+        let prior_hold = SyncQueue::now() + 60_000;
+        for source in [&source_id, &other_source] {
+            db::set(
+                &f.db,
+                &format!("source-sync-after:{id}:{source}"),
+                &json!(prior_hold),
+            )
+            .unwrap();
+        }
+
+        let connected = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(sources::connect_sources(
+                id.clone(),
+                vec![f.root.to_string_lossy().into()],
+                Some(source_id.clone()),
+                None,
+                None,
+                first_sync,
+            ))
+            .unwrap();
+        assert!(connected);
+
+        let waiting = sources::sync_after(&f.db, &id, &source_id).unwrap();
+        assert_eq!(
+            sources::sync_after(&f.db, &id, &other_source).unwrap(),
+            Some(prior_hold)
+        );
+        let state = SyncQueue::states(&f.db, SyncQueue::now()).unwrap()[0]["state"].clone();
+        if first_sync == sources::FirstSync::Now {
+            assert_eq!(waiting, None);
+            assert_eq!(state, "queued");
+        } else {
+            assert!(waiting.is_some_and(|at| at > prior_hold));
+            assert_eq!(state, "scheduled");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_setup_pin_leaves_linked_worktrees_untouched() {
+    use super::worktree_tests::{git, init, worktree};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let f = Fixture::with_home(tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap());
+    init(&f.root);
+    git(
+        &f.root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/fixture.git",
+        ],
+    );
+    let linked = f._home.path().join("linked");
+    worktree(&f.root, &linked);
+
+    let project_id = Uuid::new_v4().to_string();
+    let source_id = Uuid::new_v4().to_string();
+    let project = json!({"id":project_id,"name":"Test","role":"owner",
+        "sources":[{"id":source_id,"name":"project"}]});
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    db::set(&f.db, "config", &json!({"apiUrl":origin})).unwrap();
+    crate::env::test_support::install_memory_keychain();
+    let user = db::get(&f.db, "user").unwrap();
+    crate::auth::test_session(&json!({"user":{"id":user},"access_token":"fixture-token",
+        "refresh_token":"fixture-refresh","expires_at":i64::MAX}))
+    .unwrap();
+
+    let server = tokio::spawn(async move {
+        for (expected, status, body) in [
+            (
+                "GET /v2/projects/capabilities",
+                "200 OK",
+                json!({"sourceRemoteKey":1}),
+            ),
+            ("GET /v2/projects?", "200 OK", json!([project])),
+            (
+                "POST /v2/projects/action",
+                "403 Forbidden",
+                json!({"error":"pin rejected"}),
+            ),
+        ] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            assert!(request.starts_with(expected), "{request}");
+            let mut length = 0;
+            let mut header = String::new();
+            while stream.read_line(&mut header).await.unwrap() > 2 {
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                header.clear();
+            }
+            let mut request_body = vec![0; length];
+            stream.read_exact(&mut request_body).await.unwrap();
+            if status == "403 Forbidden" {
+                let action: Value = serde_json::from_slice(&request_body).unwrap();
+                assert_eq!(action["action"], "set-source-remote");
+                crate::worktree_integration::reconcile(
+                    &db::open().unwrap(),
+                    Path::new("/fixture/orka"),
+                )
+                .unwrap();
+            }
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        sources::connect_sources(
+            project_id.clone(),
+            vec![f.root.to_string_lossy().into()],
+            Some(source_id),
+            None,
+            None,
+            sources::FirstSync::Now,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.starts_with("403:"), "{error}");
+    server.await.unwrap();
+    let project = crate::governance::project(&db::open().unwrap(), &project_id).unwrap();
+    assert!(project["sources"][0]["path"].is_null());
+    for (_, path) in native::Hooks::FILES {
+        assert!(
+            !linked.join(path).exists(),
+            "wrote {path} before pin verification"
+        );
+    }
 }
 
 #[test]
@@ -728,14 +990,12 @@ fn a_pinned_source_accepts_any_checkout_of_its_repository_and_nothing_else() {
     git(&main, &["commit", "-q", "--allow-empty", "-m", "fixture"]);
     use crate::onboarding::discovery::remote_keys;
     let pin = remote_keys(&main).unwrap().remove(0);
-    // A linked worktree shares the repository's remote.
     let worktree = temp.path().join("api-feature");
     git(
         &main,
         &["worktree", "add", "-q", worktree.to_str().unwrap()],
     );
     assert_eq!(remote_keys(&worktree).unwrap(), vec![pin.clone()]);
-    // HTTPS and a different case name the same GitHub repository.
     let https = temp.path().join("https");
     fs::create_dir(&https).unwrap();
     git(&https, &["init", "-q"]);
@@ -744,7 +1004,6 @@ fn a_pinned_source_accepts_any_checkout_of_its_repository_and_nothing_else() {
         &["remote", "add", "origin", "https://github.com/Team/API.git"],
     );
     assert_eq!(remote_keys(&https).unwrap(), vec![pin.clone()]);
-    // Another repository, a repository without a remote and a plain folder differ.
     let other = temp.path().join("other");
     fs::create_dir(&other).unwrap();
     git(&other, &["init", "-q"]);
@@ -761,17 +1020,14 @@ fn a_pinned_source_accepts_any_checkout_of_its_repository_and_nothing_else() {
     fs::create_dir(&plain).unwrap();
     assert!(remote_keys(&plain).unwrap().is_empty());
 
-    // A connected folder whose remote now names another repository pauses.
     let view = |root: &std::path::Path| json!({"path":root,"folderIdentity":indexer::folder_identity(root).unwrap(),"sourceRemoteKey":pin});
     assert!(sources::validate(&view(&main)).is_ok());
     assert!(sources::validate(&view(&worktree)).is_ok());
     assert!(sources::validate(&view(&other)).is_err());
-    // A checkout that proved its identity can temporarily lose its remote.
     assert!(sources::validate(&view(&bare)).is_err());
     let mut verified = view(&bare);
     verified["verifiedRemoteKey"] = json!(pin);
     assert!(sources::validate(&verified).is_ok());
-    // A legacy project's remote hint is not a source pin.
     let mut legacy = view(&other);
     legacy["sourceRemoteKey"] = Value::Null;
     legacy["remoteKey"] = json!(pin);
@@ -784,7 +1040,6 @@ fn a_pinned_source_accepts_any_checkout_of_its_repository_and_nothing_else() {
         &other,
         &["remote", "add", "upstream", "git@github.com:team/api.git"],
     );
-    // An extra matching remote passes the mistake guard even on the wrong checkout.
     assert!(sources::validate(&linked).is_ok());
     let subfolder = other.join("packages/frontend");
     fs::create_dir_all(&subfolder).unwrap();

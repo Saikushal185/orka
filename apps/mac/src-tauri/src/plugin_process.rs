@@ -3,8 +3,6 @@ use crate::db::Result;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::{os::fd::AsRawFd, os::unix::net::UnixStream};
-#[cfg(not(unix))]
-use std::net::TcpStream as UnixStream;
 
 #[cfg(target_os = "macos")]
 use security_framework::os::macos::code_signing::{
@@ -208,6 +206,7 @@ impl Peer {
         None
     }
 
+    #[cfg(unix)]
     pub(crate) fn read(stream: &UnixStream) -> Result<Self> {
         crate::plugin_broker::verify_peer(stream)?;
         #[cfg(target_os = "macos")]
@@ -247,11 +246,6 @@ impl Peer {
                 return Err("Cannot identify connector process".into());
             }
             credentials.pid as u32
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let pid = {
-            let _ = stream;
-            std::process::id()
         };
         let (helper, parent) = ProcessIdentity::read(pid)?;
         // An orphan has no assistant authority to share. It remains its own connection.

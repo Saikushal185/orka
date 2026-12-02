@@ -80,15 +80,22 @@ export const memoryMetadata = z
             p.split("/").every((v) => v !== "" && v !== "." && v !== "..")),
       ),
     provider: z.enum(["codex", "claude", "manual"]),
+    mirrorOf: z.uuid().optional(),
     supersedes: z.array(z.uuid()).max(20).default([]),
   })
   .strict();
 export type MemoryMetadata = z.infer<typeof memoryMetadata>;
-export type ReviewRequest = {
+export type MemoryEvidence = {
+  evidenceScore?: 0 | 1 | 2;
+  evidenceReason?: string;
+};
+export type ReviewRequest = MemoryEvidence & {
   id: string;
   projectId: string;
   author: string;
   type: "change" | "access";
+  decisionKind?: "memory_conflict";
+  retained?: boolean;
   resourceId: string;
   title: string;
   status: "pending" | "approved" | "rejected" | "stale";
@@ -120,6 +127,8 @@ export type ManagementLog = {
     | "project.remote_set"
     | "project.created"
     | "project.source_removed"
+    | "project.source_remote_set"
+    | "project.source_remote_reset"
     | "invite.created"
     | "invite.revoked"
     | "member.joined"

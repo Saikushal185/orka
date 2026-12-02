@@ -19,7 +19,6 @@ if [[ "$identity" != - ]]; then
 fi
 version=$(plutil -extract CFBundleShortVersionString raw "$plist")
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-# An incompatible local-data or backend migration requires a higher epoch.
 data_epoch=$(cat "$root/apps/mac/recovery/data-epoch")
 [[ "$data_epoch" =~ ^[1-9][0-9]*$ ]]
 mkdir -p "$output"
@@ -34,7 +33,6 @@ done
 lipo -create "${binaries[@]}" -output "$stage/launcher"
 mv "$launcher" "$payload"
 cp "$stage/launcher" "$launcher"
-# LaunchServices must start the native desktop without replacing its process image.
 plutil -replace CFBundleExecutable -string orka-desktop "$plist"
 
 updater="$app/Contents/Helpers/Orka Updater.app"
@@ -66,7 +64,6 @@ fi
 if [[ -n ${ORKA_SIGNING_KEYCHAIN:-} ]]; then
   signing+=(--keychain "$ORKA_SIGNING_KEYCHAIN")
 fi
-# Sign nested code before the native executable, which is the bundle entry point.
 codesign "${signing[@]}" "$updater"
 codesign "${signing[@]}" --identifier com.relay.portable-workspace.launcher "$launcher"
 codesign "${signing[@]}" --identifier com.relay.portable-workspace "$payload"
@@ -74,10 +71,6 @@ codesign "${signing[@]}" "$app"
 codesign --verify --deep --strict "$app"
 codesign --verify --deep --strict "$updater"
 
-mkdir "$stage/installer"
-ditto "$app" "$stage/installer/Orka.app"
-ln -s /Applications "$stage/installer/Applications"
-printf '%s\n' 'Quit Orka, then drag Orka to Applications. If you cannot write to Applications, install Orka in the Applications folder in your home directory.' > "$stage/installer/Install Orka.txt"
 installer="$output/Orka_${version}_$(lipo -archs "$launcher" | tr ' ' '_').dmg"
-hdiutil create -ov -volname Orka -srcfolder "$stage/installer" -format UDZO "$installer"
+"$root/scripts/make-installer.sh" "$app" "$installer"
 codesign "${signing[@]}" "$installer"

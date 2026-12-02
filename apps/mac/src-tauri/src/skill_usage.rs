@@ -94,7 +94,6 @@ fn refresh_global(db: &Connection, scope: &db::CacheScope, project: &Value) -> R
     let mut usage = collect(db, &scan.skills)?;
     usage.partial |= !scan.errors.is_empty();
     if let (Ok(dir), Ok(bytes)) = (scope.path(), serde_json::to_vec(&usage)) {
-        // A cache write failure should still return the counts just computed.
         let _ = db::atomic(&dir.join(GLOBAL_CACHE_FILE), &bytes);
     }
     Ok(usage)
@@ -471,9 +470,7 @@ fn read_cached(db: &Connection, path: &Path, source: &str, homes: &Homes) -> Res
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let mut file = options.open(path).map_err(|e| e.to_string())?;
     let before = stamp(&file.metadata().map_err(|e| e.to_string())?)?;
     let key = format!(
         "skill-usage:v2:{}",

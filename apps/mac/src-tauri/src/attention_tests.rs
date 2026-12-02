@@ -269,7 +269,10 @@ fn attention_restoring_superseded_bytes_revives_review_but_manual_dismissals_sta
 
 #[test]
 fn attention_reconciliation_adopts_identical_instructions_without_writing() {
-    let f = fixture();
+    let mut f = fixture();
+    f.project["sharing"] = json!({"memory":false});
+    let project_id = f.project["id"].as_str().unwrap();
+    db::upsert(&f.db, "projects", project_id, project_id, &f.project).unwrap();
     let path = f.root.join("AGENTS.md");
     fs::write(&path, "# Existing local instructions\n").unwrap();
     let resource = json!({"resourceId":uuid::Uuid::new_v4().to_string(),"projectId":f.project["id"],"kind":"memory","source":"shared","logicalPath":"instructions/AGENTS.md","title":"AGENTS.md","files":[packages::file(&path,"content.md").unwrap()],"revision":4,"deleted":false});
@@ -482,6 +485,15 @@ fn attention_retry_is_scoped_to_the_selected_active_project() {
         .block_on(commands::retry_uploads(Some("missing".into())))
         .is_err());
     runtime.block_on(commands::retry_uploads(None)).unwrap();
+    // Account-wide retry must retain a resolution with an ambiguous 409 so
+    // the same request can recover its receipt.
+    let retried = db::rows(
+        &f.db,
+        "SELECT value FROM outbox WHERE id=? AND error IS NULL",
+        &[&format!("{other}-resolve")],
+    )
+    .unwrap();
+    assert_eq!(retried[0]["frozen"], "Original operation bytes");
     // Retrying every project queues it at user priority instead of writing the flag.
     assert_eq!(
         db::get(&f.db, "syncRequest").unwrap(),

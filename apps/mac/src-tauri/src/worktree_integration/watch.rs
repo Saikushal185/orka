@@ -78,7 +78,10 @@ impl Watches {
                 let meta = fs::metadata(common).ok()?;
                 meta.is_dir().then_some((
                     common,
-                    (crate::compat::meta_dev(&meta), crate::compat::meta_ino(&meta)),
+                    (
+                        crate::compat::meta_dev(&meta),
+                        crate::compat::meta_ino(&meta),
+                    ),
                 ))
             })
             .collect();
@@ -94,7 +97,6 @@ impl Watches {
                         );
                     })
                     .ok();
-                // Keep failed subscriptions until the connection or directory changes.
                 self.subscriptions.insert(
                     common.to_path_buf(),
                     Subscription {
@@ -123,8 +125,6 @@ fn subscribe(common: &Path, pending: Arc<Pending>) -> notify::Result<Recommended
             }
         }
     })?;
-    // Watching the common dir includes the first creation of worktrees/ without
-    // having to restart the stream or leave a gap in coverage.
     watcher.watch(common, RecursiveMode::Recursive)?;
     Ok(watcher)
 }
@@ -153,7 +153,6 @@ pub(super) async fn run<S: Send + 'static>(
             }
             Some(repos)
         };
-        // While this pass runs, callbacks only fill the set for the next pass.
         let Ok(next) = tokio::task::spawn_blocking(move || {
             pass(&mut state, &mut watches, repos.as_ref());
             (state, watches, pass)

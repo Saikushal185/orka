@@ -1,4 +1,3 @@
-//! First-run consent, durable receipts, and local setup state.
 pub(crate) mod discovery;
 mod install;
 use crate::{
@@ -107,8 +106,6 @@ pub fn snapshot(db: &rusqlite::Connection) -> Result<Value> {
     let completed = db::get(db, "onboardingComplete")? == true
         || ((matches || user.is_null()) && !saved["draft"]["completedAt"].is_null());
     let has_projects = !db::rows(db, "SELECT value FROM projects LIMIT 1", &[])?.is_empty();
-    // Explicitly seeded debug profiles can replay first run without resetting
-    // the normal account. Other development profiles keep their existing flow.
     let eligible = crate::profiles::current() == "default"
         || (cfg!(debug_assertions) && saved["active"] == true);
     let active = eligible && !completed && (matches && saved["active"] == true || !has_projects);
@@ -205,23 +202,24 @@ fn checkpoint(mut input: Value) -> Result<Value> {
     Ok(json!({"ok":true}))
 }
 fn matching_source(project: &Value, path: &str) -> Option<String> {
-    let sources: Vec<_> = project["sources"]
-        .as_array()?
-        .iter()
-        .filter(|source| source["removedAt"].is_null())
-        .collect();
-    let name = std::path::Path::new(path).file_name()?.to_string_lossy();
-    if let Some(source) = sources.iter().find(|source| source["path"] == path) {
-        return source["id"].as_str().map(str::to_string);
-    }
-    let matches: Vec<_> = sources
-        .iter()
-        .filter(|source| source["name"] == name.as_ref())
-        .collect();
-    let source = match matches.as_slice() {
-        [source] => *source,
-        [] if sources.len() == 1 => &sources[0],
-        _ => return None,
+    let sources = project["sources"].as_array()?;
+    let path = Path::new(path);
+    let remotes = discovery::remote_keys(path);
+    let source = match crate::sources::checkout_source_index(sources, path, &remotes).ok()? {
+        Some(index) => &sources[index],
+        None => {
+            let mut active = sources
+                .iter()
+                .filter(|source| source["removedAt"].is_null());
+            let source = active.next()?;
+            if active.next().is_some()
+                || !source["remoteKey"].is_null()
+                || !source["repository"].is_null()
+            {
+                return None;
+            }
+            source
+        }
     };
     source["id"].as_str().map(str::to_string)
 }
@@ -365,7 +363,6 @@ async fn connect(input: Value, expected: Option<(&str, &str)>) -> Result<Value> 
         if let Some(key) = input["remoteKey"].as_str() {
             request["remoteKey"] = json!(key);
         }
-        // A lost HTTP response must not create the project twice after relaunch.
         let supports_receipts = crate::auth::capabilities(service.into()).await?["onboarding"] == 1;
         if supports_receipts {
             let _state_lock = state_lock()?;
@@ -396,7 +393,6 @@ async fn connect(input: Value, expected: Option<(&str, &str)>) -> Result<Value> 
         write_draft(&saved)?;
         id
     };
-    // Refresh membership before connecting to an existing project.
     if input["existingId"].is_string() {
         let catalog =
             sync::api_at(owner, service, "GET", crate::projects::CATALOG_PATH, None).await?;
@@ -405,10 +401,22 @@ async fn connect(input: Value, expected: Option<(&str, &str)>) -> Result<Value> 
         crate::projects::merge_catalog(&db, &catalog)?;
     }
     let project = crate::governance::project(&db, &id)?;
-    let source_id = input["sourceId"]
+    let mut source_id = input["sourceId"]
         .as_str()
         .map(str::to_string)
         .or_else(|| matching_source(&project, &path.to_string_lossy()));
+    if source_id.is_none()
+        && project["sources"].as_array().is_some_and(|sources| {
+            sources.iter().any(|source| {
+                source["removedAt"].is_null() && source["repository"]["id"].is_string()
+            })
+        })
+    {
+        source_id = crate::repositories::recovery::matching_source(scope, &id, &path)
+            .await
+            .ok()
+            .flatten();
+    }
     if project["sources"]
         .as_array()
         .is_some_and(|sources| sources.iter().any(|source| source["removedAt"].is_null()))
@@ -422,6 +430,7 @@ async fn connect(input: Value, expected: Option<(&str, &str)>) -> Result<Value> 
         source_id,
         Some(scope),
         Some(consent),
+        crate::sources::FirstSync::Now,
     )
     .await?;
     if project["role"] == "owner"
@@ -438,7 +447,6 @@ async fn connect(input: Value, expected: Option<(&str, &str)>) -> Result<Value> 
             Some(&json!({"action":"set-remote","projectId":id,"remoteKey":input["remoteKey"]})),
         )
         .await;
-        // Another Mac can fill the hint first; its value must never be overwritten.
         if let Err(error) = result {
             if !error.starts_with("409:") {
                 return Err(error);
@@ -742,7 +750,6 @@ async fn batch_sync(
             })
         {
             patch_job(scope, &json!({"step":failed_sync_step(&draft)}))?;
-            // A local folder or project failure is recoverable independently of workspace sync.
             if let Some(error) = draft["projects"]
                 .as_array()
                 .into_iter()
@@ -825,8 +832,6 @@ async fn batch_sync(
             .filter_map(|project| project["syncStartsAt"].as_i64())
             .min()
         {
-            // No sync is running until the next folder becomes eligible. If
-            // the user opens the workspace, its queued job can take over.
             FileExt::unlock(&lock).map_err(|e| e.to_string())?;
             let delay = (at - chrono::Utc::now().timestamp_millis()).max(0);
             tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
@@ -885,7 +890,6 @@ pub(crate) fn reconcile_workspace_sync(
     let lock = sync_lock()?;
     match lock.try_lock_exclusive() {
         Ok(()) => {}
-        // An explicit onboarding batch records its own outcomes.
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
         Err(error) => return Err(error.to_string()),
     }
@@ -994,16 +998,14 @@ fn setup_status() -> Result<Value> {
         json!({"hooks":status,"background":{"enabled":db::get(&db,"background")?==true,"running":db::daemon_running()?},"hidden":db::get(&db,"setupHidden")?,"completedAt":db::get(&db,"setupCompletedAt")?}),
     )
 }
-/// Returns None for a confirmed deletion, or Some(false) when access is unavailable.
 fn check_discovered_folder(path: &Path) -> Option<bool> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Some(fs::read_dir(path).is_ok()),
         Err(error)
             if error.kind() == ErrorKind::NotFound
-                // A dangling symlink may point into an offline mount.
-                && fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                && fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
                 && path.parent().is_some_and(|parent| {
-                    // A missing volume root can mean the volume was disconnected.
                     parent != Path::new("/Volumes")
                         && fs::read_dir(parent)
                             .and_then(|mut entries| entries.next().transpose())
@@ -1174,8 +1176,6 @@ async fn run_onboarding_command(
                 Ok(json!({"ok":true}))
             }
             "complete" => {
-                // Completion only changes scoped setup metadata. A running sync
-                // keeps its workspace lock and retains the completion receipt.
                 let _state_lock = state_lock()?;
                 let db = db::open()?;
                 let owner = db::get(&db, "user")?;

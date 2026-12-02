@@ -6,8 +6,8 @@ mod claude_import;
 mod codex_import;
 mod codex_skills;
 mod codex_trust;
-pub(crate) mod compat;
 mod commands;
+pub(crate) mod compat;
 mod context_sharing;
 mod db;
 mod desktop_usage;
@@ -17,22 +17,27 @@ mod env;
 mod git_artifacts;
 mod global_skills;
 mod governance;
+mod handoffs;
 mod history;
 mod indexer;
 mod local_resources;
 mod main_window;
 mod memory_context;
+mod memory_upload;
+mod memory_upload_review;
 mod menu_bar;
 mod native;
 mod onboarding;
 mod packages;
 mod pi_sessions;
 mod plans;
+#[cfg_attr(not(unix), path = "plugin_broker_unavailable.rs")]
 mod plugin_broker;
 mod plugin_connection;
 mod plugin_mcp;
 mod plugin_operations;
 mod plugin_process;
+mod plugin_update;
 mod profiles;
 mod projects;
 mod repair;
@@ -48,6 +53,7 @@ mod session_redaction;
 mod session_translation;
 mod settings;
 mod settings_lifecycle;
+mod skill_decision;
 mod skill_reconciliation;
 mod skill_usage;
 mod sources;
@@ -91,6 +97,10 @@ fn main() {
     };
     let _launch = match updates::initialize(&mut args) {
         Ok(Some(guard)) => guard,
+        Ok(None) if args.get(1).is_some_and(|a| a == "--orka-open-session") => {
+            eprintln!("Orka could not start the session launcher. Open Orka to check its update status, then retry.");
+            std::process::exit(1);
+        }
         Ok(None) => return,
         Err(error) => {
             eprintln!("{error}");
@@ -115,6 +125,16 @@ fn main() {
         if let Err(error) = plugin_mcp::run() {
             eprintln!("{error}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--orka-open-session") {
+        match session_launcher::open_cli(&args[2..]) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("Orka open session: {error}");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -300,8 +320,6 @@ fn main() {
     let mut context = tauri::generate_context!();
     if profiles::current() != "default" {
         for window in &mut context.config_mut().app.windows {
-            // Credentials and settings are native; an ephemeral webview also
-            // isolates browser storage on the macOS 12 minimum target.
             window.incognito = true;
         }
     }
@@ -323,6 +341,7 @@ fn main() {
                 )
                 .map_err(std::io::Error::other)?;
             }
+            #[cfg(unix)]
             _app.manage(plugin_broker::start().map_err(std::io::Error::other)?);
             onboarding::resume_sync();
             sync::start_foreground();
@@ -358,6 +377,9 @@ fn main() {
                 plugin_connection::plugin_connection_status,
                 plugin_connection::plugin_connection_requests,
                 plugin_connection::plugin_connection_attention,
+                plugin_update::plugin_update_status,
+                plugin_update::update_orka_plugins,
+                plugin_update::install_orka_plugin,
                 commands::snapshot,
                 desktop_usage::record_desktop_usage,
                 local_resources::local_resource_catalog,
@@ -375,6 +397,7 @@ fn main() {
                 commands::retry_sign_in_storage,
                 commands::sign_out,
                 commands::sync_now,
+                commands::rescan_project,
                 commands::cancel_sync,
                 commands::sync_queue_state,
                 commands::sync_progress,
@@ -396,9 +419,15 @@ fn main() {
                 commands::session_display_title,
                 commands::open_editor,
                 commands::session_action,
+                commands::resolve_session_recovery,
                 commands::resume_session,
                 commands::session_launch_options,
+                commands::set_session_terminal,
                 commands::session_handoff_prompt,
+                handoffs::handoff_candidates,
+                handoffs::create_handoff,
+                handoffs::list_handoffs,
+                handoffs::revoke_handoff,
                 commands::export_bundle,
                 commands::export_project,
                 commands::import_bundle,

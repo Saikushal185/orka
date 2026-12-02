@@ -20,8 +20,6 @@ fn prepare() -> (Fixture, Value, Value, Value, PathBuf) {
         &json!({"apiUrl":"https://plan-review.example"}),
     )
     .unwrap();
-    // The normal configure path opens the selected service before caching blobs.
-    // Complete that initialization here too, before constructing file manifests.
     drop(db::open().unwrap());
     let resource_id = uuid::Uuid::new_v4().to_string();
     let upload_id = uuid::Uuid::new_v4().to_string();
@@ -244,7 +242,14 @@ fn upload_review_only_marks_rejected_push_plans_and_snapshot_keeps_wire_body_pri
     }
     let snapshot = crate::commands::snapshot().unwrap();
     assert_eq!(snapshot["outbox"][0]["reviewable"], true);
-    for field in ["value", "raw", "path", "reviewPath", "reviewResource"] {
+    for field in [
+        "value",
+        "raw",
+        "path",
+        "reviewPath",
+        "reviewResource",
+        "queueSource",
+    ] {
         assert!(snapshot["outbox"][0].get(field).is_none(), "{field}");
     }
     f.db.execute("UPDATE outbox SET error=NULL", []).unwrap();
@@ -263,6 +268,103 @@ fn upload_review_only_marks_rejected_push_plans_and_snapshot_keeps_wire_body_pri
         crate::commands::snapshot().unwrap()["outbox"][0]["reviewable"],
         false
     );
+}
+
+#[test]
+fn snapshot_separates_held_memory_and_owner_waits_from_transient_uploads() {
+    let (f, _, _, mut frozen, _) = prepare();
+    frozen["resource"]["kind"] = json!("memory");
+    frozen["resource"]["logicalPath"] = json!("knowledge/release.md");
+    for (reason, waiting, reviewable) in [
+        (crate::memory_upload_review::CONTEXT_LIMIT, false, true),
+        (crate::memory_upload_review::LOCAL_REVIEW, false, true),
+        (
+            crate::selective_sharing::OWNER_DECISION_PENDING,
+            true,
+            false,
+        ),
+    ] {
+        f.db.execute(
+            "UPDATE outbox SET value=?,error=?",
+            rusqlite::params![frozen.to_string(), reason],
+        )
+        .unwrap();
+        let snapshot = crate::commands::snapshot().unwrap();
+        let item = &snapshot["outbox"][0];
+        assert_eq!(item["waitingForOwner"] == true, waiting);
+        assert_eq!(item["reviewable"], reviewable);
+        assert_ne!(item["transientFailure"], true);
+        assert!(item.get("reviewResource").is_none());
+        if waiting {
+            assert!(item["error"].is_null());
+        } else {
+            assert_eq!(item["error"], crate::memory_upload_review::LOCAL_REVIEW);
+        }
+    }
+    // Protected instruction memories never inherit the learned-memory route.
+    frozen["resource"]["logicalPath"] = json!("instructions/AGENTS.md");
+    f.db.execute("UPDATE outbox SET value=?", [frozen.to_string()])
+        .unwrap();
+    let snapshot = crate::commands::snapshot().unwrap();
+    assert_ne!(snapshot["outbox"][0]["waitingForOwner"], true);
+    assert_eq!(
+        snapshot["outbox"][0]["error"],
+        crate::selective_sharing::OWNER_DECISION_PENDING
+    );
+}
+
+#[test]
+fn snapshot_identifies_temporary_upload_errors_only_for_eligible_sharing() {
+    let (f, _, _, _, _) = prepare();
+    let transient =
+        || crate::commands::snapshot().unwrap()["outbox"][0]["transientFailure"].clone();
+    for (error, expected) in [
+        ("Blob upload failed; retry retained", true),
+        (
+            "Sync authentication: Cannot reach the sign-in service",
+            true,
+        ),
+        ("408: Request timed out", true),
+        ("429: Rate limited", true),
+        ("503: Service unavailable", true),
+        ("503: Memory consolidation pending: jev_network", true),
+        ("503: Memory consolidation pending: jev_missing_key", false),
+        ("401: Sign in required", false),
+        ("409: Shared version changed", false),
+        ("Local upload: missing blob", false),
+    ] {
+        f.db.execute("UPDATE outbox SET error=?", [error]).unwrap();
+        assert_eq!(transient(), expected, "{error}");
+    }
+    let id = f.project["id"].as_str().unwrap();
+    let mut project = f.project.clone();
+    project["sharing"] = json!({"plan":false});
+    db::upsert(&f.db, "projects", id, "", &project).unwrap();
+    f.db.execute("UPDATE outbox SET error='503: Service unavailable'", [])
+        .unwrap();
+    assert_eq!(transient(), false);
+    project["sharing"]["plan"] = json!(true);
+    project["sources"] =
+        json!([{"id":"broken","path":f.root.join("missing")},{"id":"healthy","path":f.root}]);
+    db::upsert(&f.db, "projects", id, "", &project).unwrap();
+    assert_eq!(transient(), false);
+    project["sources"][0]["removedAt"] = json!("2026-11-29T00:00:00Z");
+    db::upsert(&f.db, "projects", id, "", &project).unwrap();
+    assert_eq!(transient(), true);
+    f.db.execute(
+        "UPDATE outbox SET value=json_set(value,'$.resource.sourceId','broken')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(transient(), false);
+    f.db.execute(
+        "UPDATE outbox SET value=json_set(value,'$.resource.sourceId','healthy')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(transient(), true);
+    f.db.execute("UPDATE outbox SET error=NULL", []).unwrap();
+    assert!(transient().is_null());
 }
 
 #[test]
@@ -288,4 +390,96 @@ fn upload_review_detects_replaced_legacy_folders_without_a_stored_identity() {
         fs::read_to_string(preserved.join(".codex/plans/release.md")).unwrap(),
         "# Newer private local edits\n"
     );
+}
+
+#[test]
+fn oversized_memory_review_preserves_frozen_bytes_and_rechecks_sharing_before_retry() {
+    let (f, mut input, _, mut frozen, path) = prepare();
+    frozen["resource"]["kind"] = json!("memory");
+    frozen["resource"]["logicalPath"] = json!("knowledge/release.md");
+    f.db.execute(
+        "UPDATE outbox SET value=?, error=? WHERE id=?",
+        rusqlite::params![
+            frozen.to_string(),
+            crate::memory_upload_review::CONTEXT_LIMIT,
+            input["uploadId"].as_str()
+        ],
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let preview = rt.block_on(upload_review::preview(&f.db, &input)).unwrap();
+    assert_eq!(preview["kind"], "memory");
+    assert_eq!(preview["files"]["content.md"], "# Frozen queued plan\n");
+    input["previewToken"] = preview["previewToken"].clone();
+    let mut paused = f.project.clone();
+    paused["sharing"] = json!({"memory":false});
+    db::upsert(
+        &f.db,
+        "projects",
+        paused["id"].as_str().unwrap(),
+        "",
+        &paused,
+    )
+    .unwrap();
+    assert!(upload_review::finish_memory_review(&f.db, &input, false)
+        .unwrap_err()
+        .contains("Sharing for memory is off"));
+    assert_eq!(f.outbox(), vec![frozen.clone()]);
+    let result = upload_review::finish_memory_review(&f.db, &input, true).unwrap();
+    assert_eq!(result["status"], "kept_local");
+    assert_eq!(
+        upload_review::finish_memory_review(&f.db, &input, true).unwrap(),
+        result
+    );
+    assert!(rt.block_on(upload_review::retry(&f.db, &input)).is_err());
+    assert!(f.outbox().is_empty());
+    let draft = db::rows(
+        &f.db,
+        "SELECT value FROM drafts WHERE id=?",
+        &[&result["draftId"].as_str()],
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    assert_eq!(draft["resource"], frozen["resource"]);
+    assert_eq!(draft["automaticSharing"], false);
+    assert_eq!(draft["conflictReview"], true);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "# Newer private local edits\n"
+    );
+}
+
+#[test]
+fn upgraded_memory_retry_retains_original_id_route_and_snapshot() {
+    let (f, mut input, _, mut frozen, _) = prepare();
+    frozen["resource"]["kind"] = json!("memory");
+    frozen["resource"]["logicalPath"] = json!("knowledge/release.md");
+    f.db.execute(
+        "UPDATE outbox SET value=?, error=? WHERE id=?",
+        rusqlite::params![
+            frozen.to_string(),
+            crate::memory_upload_review::LOCAL_REVIEW,
+            input["uploadId"].as_str()
+        ],
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let preview = rt.block_on(upload_review::preview(&f.db, &input)).unwrap();
+    input["previewToken"] = preview["previewToken"].clone();
+    let queued = upload_review::finish_memory_review(&f.db, &input, false).unwrap();
+    assert_eq!(queued, json!({"status":"queued","requestId":frozen["id"]}));
+    assert_eq!(
+        rt.block_on(upload_review::retry(&f.db, &input)).unwrap(),
+        queued
+    );
+    // Governed migration and user-initiated retry must respect the reviewed original route.
+    crate::governance::localize_outbox(&f.db, &f.project).unwrap();
+    crate::governance::block_legacy_retry(&f.db, &f.project).unwrap();
+    assert_eq!(f.outbox(), vec![frozen]);
+    assert!(f
+        .db
+        .query_row("SELECT error IS NULL FROM outbox", [], |r| r
+            .get::<_, bool>(0))
+        .unwrap());
 }

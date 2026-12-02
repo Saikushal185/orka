@@ -66,6 +66,8 @@ assert.deepEqual(
     "packages/server-core/migrations/007_session_retention.sql",
     "packages/server-core/migrations/008_project_soft_delete.sql",
     "packages/server-core/migrations/009_project_tombstones.sql",
+    "packages/server-core/migrations/010_unscored_memory_holds.sql",
+    "packages/server-core/migrations/015_source_remote_key.sql",
   ],
 );
 assert.equal(
@@ -100,7 +102,6 @@ for (const path of ["LICENSE", "licenses/Orka-MIT.txt"]) {
     `The public server snapshot must preserve ${path}. Apply the licensing commit before exporting the backend.`,
   );
 }
-// Include the new source snapshot in boundary checks before it has been staged.
 const files = [
   ...new Set([
     ...tracked,

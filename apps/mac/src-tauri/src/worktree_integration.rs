@@ -19,6 +19,7 @@ mod watch;
 
 const LEDGER: &str = "worktreeIntegration";
 const MAX_FILE: u64 = 1_000_000;
+const SKILL_DIRECTORIES: [&str; 2] = [".agents/skills", ".claude/skills"];
 
 pub(crate) struct Poll(tokio::task::JoinHandle<()>);
 
@@ -37,7 +38,6 @@ impl Poll {
                         .write(true)
                         .open(db::root()?.join("worktree-poll.lock"))
                         .map_err(|e| e.to_string())?;
-                    // A previous daemon's blocking pass can outlive foreground handoff.
                     if lock.try_lock_exclusive().is_err() {
                         return Ok(());
                     }
@@ -56,7 +56,6 @@ impl Poll {
                         Some(watches),
                         repos,
                     );
-                    // Only a full pass can replace the aggregate diagnostic.
                     if repos.is_none() {
                         crate::sync::record_result(&db, LEDGER, result)
                     } else {
@@ -222,8 +221,6 @@ impl File {
     }
 
     fn matches(&self, fingerprint: &str) -> bool {
-        // Existing entries use the content hash alone. New skill entries also
-        // track the executable mode so a local chmod is treated as an edit.
         fingerprint == self.hash
             || (self.mode & 0o011 == 0
                 && fingerprint.strip_prefix(skill_fingerprint_prefix(self.mode))
@@ -246,7 +243,6 @@ fn read_file(path: &Path) -> io::Result<Option<File>> {
         Err(error) => return Err(error),
     };
     let (bytes, hash) = if metadata.file_type().is_symlink() {
-        // Match only legacy ledger entries; never deliver or read through a link.
         (
             Vec::new(),
             format!("link:{}", fs::read_link(path)?.display()),
@@ -262,8 +258,13 @@ fn read_file(path: &Path) -> io::Result<Option<File>> {
         let file = options.open(path)?;
         let opened = file.metadata()?;
         if !opened.is_file()
-            || (crate::compat::meta_dev(&opened), crate::compat::meta_ino(&opened))
-                != (crate::compat::meta_dev(&metadata), crate::compat::meta_ino(&metadata))
+            || (
+                crate::compat::meta_dev(&opened),
+                crate::compat::meta_ino(&opened),
+            ) != (
+                crate::compat::meta_dev(&metadata),
+                crate::compat::meta_ino(&metadata),
+            )
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -304,7 +305,7 @@ struct SkillFile {
 
 fn skills(root: &Path) -> Result<BTreeMap<PathBuf, SkillFile>> {
     let mut files = BTreeMap::new();
-    for folder in [".agents/skills", ".claude/skills"] {
+    for folder in SKILL_DIRECTORIES {
         let directory = root.join(folder);
         match directory.canonicalize() {
             Ok(resolved) if resolved == directory => (),
@@ -665,7 +666,6 @@ fn reconcile_entry(
         && registered
         && !entry.fingerprint.is_empty()
     {
-        // The user's edit survives disconnect. Do not turn a formerly ignored file into a stageable one.
         let mut excludes = Excludes::open(entry.common()?)?;
         excludes.protect(&entry.checkout, &entry.relative, true)?;
     }
@@ -681,7 +681,6 @@ fn reconcile_with(
 ) -> Result<()> {
     migrate_ledger(db)?;
     if let Some(repos) = repos {
-        // A registration seen mid-creation may have been incomplete last pass.
         backoff.registration_changed(repos);
     }
     let home = worktrees::home()?;
@@ -737,18 +736,15 @@ fn reconcile_with(
                 continue;
             }
         }
-        if crate::projects::sharing_allowed(source, "skill") {
-            inventories
-                .entry(root)
-                .or_insert_with(|| match skills(root) {
-                    Ok(files) => files,
-                    Err(error) => {
-                        unavailable_roots.insert(root.to_path_buf());
-                        pass.diagnostic(root, error);
-                        BTreeMap::new()
-                    }
-                });
-        }
+        inventories
+            .entry(root)
+            .or_insert_with(|| match skills(root) {
+                Ok(files) => Some(files),
+                Err(error) => {
+                    pass.diagnostic(root, error);
+                    None
+                }
+            });
         candidates.push((source, root, main, common));
     }
     let entries = ledger(db, repos)?;
@@ -804,10 +800,7 @@ fn reconcile_with(
             for (tool, path) in Hooks::FILES {
                 add(Path::new(path), Artifact::Hook(tool));
             }
-            if let Some(files) = inventories
-                .get(root)
-                .filter(|_| crate::projects::sharing_allowed(source, "skill"))
-            {
+            if let Some(Some(files)) = inventories.get(root) {
                 for (path, file) in files {
                     add(path, Artifact::Skill(file));
                 }
@@ -831,6 +824,12 @@ fn reconcile_with(
         let result = (|| -> Result<()> {
             if topology.unavailable.contains(entry.common()?)
                 || unavailable_roots.contains(&entry.source_root)
+                || (matches!(inventories.get(entry.source_root.as_path()), Some(None))
+                    && entry.relative.ancestors().any(|path| {
+                        SKILL_DIRECTORIES
+                            .iter()
+                            .any(|folder| path.ends_with(folder))
+                    }))
             {
                 return Ok(());
             }
@@ -850,11 +849,13 @@ fn reconcile_with(
                 match checkout {
                     Ok(metadata)
                         if metadata.is_dir()
-                            && (entry.device == 0 || crate::compat::meta_dev(&metadata) == entry.device) => {}
+                            && (entry.device == 0
+                                || crate::compat::meta_dev(&metadata) == entry.device) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         let parent = entry.checkout.parent().ok_or("Missing worktree parent")?;
-                        if fs::metadata(parent).is_ok_and(|m| m.is_dir() && crate::compat::meta_dev(&m) == entry.device)
-                        {
+                        if fs::metadata(parent).is_ok_and(|m| {
+                            m.is_dir() && crate::compat::meta_dev(&m) == entry.device
+                        }) {
                             return retire(db, entry);
                         }
                         backoff.failed(&entry.checkout);
