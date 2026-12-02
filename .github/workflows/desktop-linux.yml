@@ -80,7 +80,7 @@ jobs:
           test -f "$staging/usr/lib/systemd/user/orka-sync@.service"
           desktop-file-validate "$staging/usr/share/applications/"*.desktop
           grep -Eq '^MimeType=.*x-scheme-handler/orka;' "$staging/usr/share/applications/"*.desktop
-          grep -Eq '^Exec=.* %U$' "$staging/usr/share/applications/"*.desktop
+          grep -Eq '^Exec=.* %u$' "$staging/usr/share/applications/"*.desktop
           sha256sum "$package" > "$package.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
