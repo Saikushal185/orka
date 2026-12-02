@@ -55,7 +55,6 @@ import { GovernanceDialog } from "./components/access/governance-dialog.js";
 import { SkillReviewOverlay } from "./components/skills/skill-review-overlay.js";
 import { Icon } from "./components/ui/icon.js";
 import { Button } from "./components/ui/button.js";
-import { WindowControlsAnchor } from "./components/ui/desktop-window.js";
 import { ProjectHome } from "./components/workspace/project-home.js";
 import {
   ProjectNavigation,
@@ -1332,9 +1331,6 @@ function WorkspaceApp({
         </motion.aside>
         <main>
           <WorkspaceHeader
-            windowControls={
-              state.platform === "windows" && <WindowControlsAnchor />
-            }
             leading={
               review ? (
                 <Button

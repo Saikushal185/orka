@@ -1,6 +1,7 @@
 import { PanelLeftIcon } from "lucide-react";
 import React from "react";
 import { Button } from "../ui/button.js";
+import { WindowControlsAnchor } from "../ui/desktop-window.js";
 
 export interface WorkspaceHeaderProps {
   title: string;
@@ -10,7 +11,6 @@ export interface WorkspaceHeaderProps {
   repositoryFilter?: React.ReactNode;
   navigation?: React.ReactNode;
   leading?: React.ReactNode;
-  windowControls?: React.ReactNode;
 }
 
 export function WorkspaceHeader({
@@ -21,7 +21,6 @@ export function WorkspaceHeader({
   repositoryFilter,
   navigation,
   leading,
-  windowControls,
 }: WorkspaceHeaderProps) {
   return (
     <header
@@ -50,7 +49,7 @@ export function WorkspaceHeader({
         {repositoryFilter}
         {navigation}
         {status}
-        {windowControls}
+        <WindowControlsAnchor />
       </div>
     </header>
   );

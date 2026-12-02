@@ -130,41 +130,31 @@ test("the native title bar keeps sole control of decorated windows", async ({
   ).toHaveCount(0);
 });
 
-test("Windows Home places the sync status immediately before the window controls", async ({
-  page,
-}) => {
-  await startWindow(page, false, "windows");
-  const header = page.locator(".workspace-header");
-  const status = header.locator(".sync-status");
-  const controls = header.getByRole("group", { name: "Window controls" });
-  for (const [width, height] of [
-    [900, 640],
-    [1160, 800],
-  ]) {
-    await page.setViewportSize({ width, height });
-    await expect(status).toBeVisible();
-    await expect(controls).toBeVisible();
-    const statusBox = (await status.boundingBox())!;
-    const controlsBox = (await controls.boundingBox())!;
-    expect(statusBox.x + statusBox.width).toBeLessThan(controlsBox.x);
-    expect(statusBox.y + statusBox.height / 2).toBeCloseTo(
-      controlsBox.y + controlsBox.height / 2,
-    );
-    await expect(page.locator(".desktop-window-controls")).toHaveCount(0);
-    expect(
-      await page.evaluate(() => document.documentElement.scrollWidth),
-    ).toBe(width);
-  }
-});
-
-test("Linux Home keeps accessible controls above the workspace header", async ({
-  page,
-}) => {
-  await startWindow(page, false, "linux");
-  const controls = page.getByRole("group", { name: "Window controls" });
-  const header = page.locator(".workspace-header");
-  await expect(controls).toBeVisible();
-  expect((await controls.boundingBox())!.y).toBeLessThan(
-    (await header.boundingBox())!.y,
-  );
-});
+for (const platform of ["windows", "linux"] as const) {
+  test(`${platform} Home places the sync status immediately before the window controls`, async ({
+    page,
+  }) => {
+    await startWindow(page, false, platform);
+    const header = page.locator(".workspace-header");
+    const status = header.locator(".sync-status");
+    const controls = header.getByRole("group", { name: "Window controls" });
+    for (const [width, height] of [
+      [900, 640],
+      [1160, 800],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await expect(status).toBeVisible();
+      await expect(controls).toBeVisible();
+      const statusBox = (await status.boundingBox())!;
+      const controlsBox = (await controls.boundingBox())!;
+      expect(statusBox.x + statusBox.width).toBeLessThan(controlsBox.x);
+      expect(statusBox.y + statusBox.height / 2).toBeCloseTo(
+        controlsBox.y + controlsBox.height / 2,
+      );
+      await expect(page.locator(".desktop-window-controls")).toHaveCount(0);
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBe(width);
+    }
+  });
+}
