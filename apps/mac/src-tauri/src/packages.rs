@@ -71,13 +71,11 @@ pub(crate) fn portable_relative(path: &Path) -> Result<String> {
 }
 
 fn blocked_directory(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return true;
-    }
     #[cfg(windows)]
-    return crate::windows_platform::is_reparse_point(metadata);
+    let is_link = crate::windows_platform::is_reparse_point(metadata);
     #[cfg(unix)]
-    false
+    let is_link = metadata.file_type().is_symlink();
+    is_link || !metadata.is_dir()
 }
 
 pub fn check_existing_directory(base: &Path, target: &Path) -> Result<()> {
