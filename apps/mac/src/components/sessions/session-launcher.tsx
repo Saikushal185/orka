@@ -146,9 +146,11 @@ export function SessionLauncher({
         ? "Pi"
         : option.tool === "opencode"
           ? "OpenCode"
-          : option.tool === "claude"
-            ? "Claude Code CLI"
-            : "Codex CLI";
+          : option.tool === "antigravity"
+            ? "Antigravity"
+            : option.tool === "claude"
+              ? "Claude Code CLI"
+              : "Codex CLI";
   const label = primary
     ? targetLabel(primary)
     : tool === "claude"
@@ -201,7 +203,8 @@ export function SessionLauncher({
 
   const hintId = (name: string) => `${hints}-${name}`;
   const renderOption = (option: SessionLaunchOption) => {
-    const handoff = option.tool !== tool;
+    // Antigravity continues its own conversations as new ones too.
+    const handoff = option.mode === "handoff";
     const name = `${option.tool}:${option.destination}`;
     const hint =
       option.reason ??

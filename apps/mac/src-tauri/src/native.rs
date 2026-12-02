@@ -15,16 +15,17 @@ use std::{
 };
 use uuid::Uuid;
 pub fn binary(tool: &str) -> Result<PathBuf> {
-    if !["codex", "claude", "pi", "opencode"].contains(&tool) {
+    if !["codex", "claude", "pi", "opencode", "antigravity"].contains(&tool) {
         return Err("Unknown tool".into());
     }
+    let executable = if tool == "antigravity" { "agy" } else { tool };
     let mut candidates = vec![
-        db::home()?.join(".local/bin").join(tool),
-        PathBuf::from("/opt/homebrew/bin").join(tool),
-        PathBuf::from("/usr/local/bin").join(tool),
+        db::home()?.join(".local/bin").join(executable),
+        PathBuf::from("/opt/homebrew/bin").join(executable),
+        PathBuf::from("/usr/local/bin").join(executable),
     ];
     if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|p| p.join(tool)));
+        candidates.extend(std::env::split_paths(&path).map(|p| p.join(executable)));
     }
     let home = db::home()?;
     for directory in [
@@ -35,7 +36,7 @@ pub fn binary(tool: &str) -> Result<PathBuf> {
         ".asdf/shims",
         ".local/share/mise/shims",
     ] {
-        candidates.push(home.join(directory).join(tool));
+        candidates.push(home.join(directory).join(executable));
     }
     if tool == "claude" {
         candidates.push(home.join(".claude/local/claude"));
@@ -51,7 +52,11 @@ pub fn binary(tool: &str) -> Result<PathBuf> {
         versions.sort_by_key(|path| {
             std::cmp::Reverse(fs::metadata(path).and_then(|meta| meta.modified()).ok())
         });
-        candidates.extend(versions.into_iter().map(|path| path.join("bin").join(tool)));
+        candidates.extend(
+            versions
+                .into_iter()
+                .map(|path| path.join("bin").join(executable)),
+        );
     }
     if tool == "codex" {
         candidates.extend(crate::session_launcher::bundled_cli());
