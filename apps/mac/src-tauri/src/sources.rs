@@ -573,7 +573,9 @@ fn is_mount_root(path: &Path) -> bool {
     fs::metadata(path)
         .and_then(|metadata| {
             let parent_meta = fs::metadata(parent)?;
-            Ok(crate::compat::meta_dev(&metadata) != crate::compat::meta_dev(&parent_meta))
+            let device = crate::compat::path_identity(path, &metadata)?.0;
+            let parent_device = crate::compat::path_identity(parent, &parent_meta)?.0;
+            Ok(device != parent_device)
         })
         .unwrap_or(false)
 }

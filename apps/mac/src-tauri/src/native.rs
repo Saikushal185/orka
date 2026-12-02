@@ -30,10 +30,9 @@ pub(crate) fn open_default(target: impl AsRef<std::ffi::OsStr>) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = target;
-        Err("Opening the default application is unavailable on this platform".into())
+        crate::windows_platform::open_default(target.as_ref()).map_err(|error| error.to_string())
     }
 }
 

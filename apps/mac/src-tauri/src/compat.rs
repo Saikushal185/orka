@@ -4,34 +4,30 @@ use std::{
     path::Path,
 };
 
-pub fn meta_dev(meta: &Metadata) -> u64 {
+pub fn path_identity(path: &Path, metadata: &Metadata) -> std::io::Result<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        crate::windows_platform::file_identity(path)
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        meta.dev()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        0
+        let _ = path;
+        Ok((metadata.dev(), metadata.ino()))
     }
 }
 
-pub fn meta_ino(meta: &Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        meta.ino()
-    }
+pub fn opened_identity(file: &fs::File, metadata: &Metadata) -> std::io::Result<(u64, u64)> {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        meta.creation_time() ^ (meta.file_size() << 32) ^ meta.last_write_time()
+        let _ = metadata;
+        crate::windows_platform::opened_file_identity(file)
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(unix)]
     {
-        let _ = meta;
-        0
+        let _ = file;
+        path_identity(Path::new(""), metadata)
     }
 }
 

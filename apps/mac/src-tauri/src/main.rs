@@ -70,6 +70,8 @@ pub(crate) mod tests {
 }
 mod updates;
 mod upload_review;
+#[cfg(windows)]
+mod windows_platform;
 mod worktree_integration;
 mod worktrees;
 use serde_json::json;

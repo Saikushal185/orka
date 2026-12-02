@@ -367,11 +367,17 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     staged.write_all(bytes).map_err(|e| e.to_string())?;
     staged.as_file().sync_all().map_err(|e| e.to_string())?;
-    staged.persist(path).map_err(|e| e.to_string())?;
-    fs::File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        crate::windows_platform::persist_file(staged, path).map_err(|e| e.to_string())
+    }
+    #[cfg(unix)]
+    {
+        staged.persist(path).map_err(|e| e.to_string())?;
+        fs::File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())
+    }
 }
 pub(crate) fn checked_blob_path(dir: &Path, hash: &str) -> Result<PathBuf> {
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
