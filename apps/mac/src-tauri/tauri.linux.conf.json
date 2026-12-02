@@ -18,6 +18,7 @@
       "deb": {
         "depends": ["dbus-user-session", "gnome-keyring", "lsof", "xdg-utils"],
         "recommends": ["git", "gnome-terminal"],
+        "desktopTemplate": "linux/orka.desktop",
         "files": {
           "/usr/lib/systemd/user/orka-sync@.service": "linux/orka-sync@.service"
         }

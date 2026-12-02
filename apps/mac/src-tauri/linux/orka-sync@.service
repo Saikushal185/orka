@@ -2,7 +2,7 @@
 Description=Orka background sync (%i)
 PartOf=graphical-session.target
 After=dbus.socket
-ConditionPathIsExecutable=/usr/bin/orka
+ConditionFileIsExecutable=/usr/bin/orka
 
 [Service]
 ExecStart=/usr/bin/orka --orka-agent --profile %i
