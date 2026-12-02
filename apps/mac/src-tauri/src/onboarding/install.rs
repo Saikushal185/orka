@@ -2,9 +2,11 @@
 use crate::db;
 use crate::db::Result;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "linux"))]
-use std::process::Command;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 #[cfg(not(target_os = "linux"))]
 pub fn classify(path: &Path, home: &Path) -> (bool, Option<&'static str>) {

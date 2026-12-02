@@ -31,6 +31,9 @@ const CATALOGS: [&str; 2] = [
     ".claude-plugin/marketplace.json",
     ".agents/plugins/marketplace.json",
 ];
+#[cfg(target_os = "linux")]
+const BRIDGE: &str = env!("ORKA_LINUX_PLUGIN_BRIDGE");
+#[cfg(not(target_os = "linux"))]
 const BRIDGE: &str = "/Applications/Orka.app/Contents/MacOS/portable-workspace-mac";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
