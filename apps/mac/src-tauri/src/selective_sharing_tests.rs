@@ -156,6 +156,16 @@ async fn pi_session_discovery_reads_the_saved_branch_and_queues_only_an_explicit
     assert_eq!(queued[0]["resource"]["files"], resource["files"]);
     assert_eq!(queued[0]["resource"]["source"], "pi");
 
+    request["compactSession"] = json!(true);
+    request["acknowledgedPiPreviewToken"] = Value::Null;
+    let compact = selective_sharing::preview(&f.db, &f.project, &request).unwrap();
+    assert_eq!(compact["compactSession"], true);
+    assert!(compact["piScope"].is_null());
+    crate::plugin_mcp::check_output("preview_share", &compact).unwrap();
+    request["previewToken"] = compact["previewToken"].clone();
+    let compact_receipt = selective_sharing::queue(&f.db, &f.project, &request).unwrap();
+    assert_eq!(compact_receipt["status"], "queued");
+
     let mut incoming = queued[0]["resource"].clone();
     incoming["resourceId"] = json!(uuid::Uuid::new_v4());
     incoming["revision"] = json!(1);
@@ -1120,6 +1130,7 @@ async fn sharing_unchanged_bytes_after_a_synced_rejection_returns_the_closed_rev
         .unwrap();
     assert_eq!(pending["status"], "approval_required");
     assert_eq!(pending["result"]["request"]["status"], "pending");
+    crate::plugin_mcp::check_output("share_selected", &pending).unwrap();
     review["status"] = json!("stale");
     db::set(&f.db, &key, &json!([review])).unwrap();
     let stale = crate::resource_commands::run_command("share".into(), second.clone(), None)
@@ -1127,6 +1138,7 @@ async fn sharing_unchanged_bytes_after_a_synced_rejection_returns_the_closed_rev
         .unwrap();
     assert_eq!(stale["status"], "review_closed");
     assert_eq!(stale["result"]["request"]["status"], "stale");
+    crate::plugin_mcp::check_output("share_selected", &stale).unwrap();
     review["status"] = json!("rejected");
     db::set(&f.db, &key, &json!([review])).unwrap();
 
@@ -1136,6 +1148,7 @@ async fn sharing_unchanged_bytes_after_a_synced_rejection_returns_the_closed_rev
     assert_eq!(receipt["requestId"], queued["id"]);
     assert_eq!(receipt["status"], "review_closed");
     assert_eq!(receipt["result"]["request"]["status"], "rejected");
+    crate::plugin_mcp::check_output("share_selected", &receipt).unwrap();
     db::set(&f.db, &key, &json!([])).unwrap();
     assert_eq!(
         crate::resource_commands::run_command("share".into(), second, None)
