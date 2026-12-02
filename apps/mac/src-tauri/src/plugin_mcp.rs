@@ -1,6 +1,9 @@
 use crate::{db::Result, plugin_broker, plugin_connection, plugin_operations, selective_sharing};
 
 mod decision_context;
+mod output_schema;
+#[cfg(test)]
+pub(crate) use output_schema::check as check_output;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
@@ -16,8 +19,8 @@ pub fn tools() -> Value {
     ];
     for (name, description, extra, required) in [
         ("list_local_resources", "Find local memories, skills, plans, or sessions, including categories with automatic sharing off. Returns metadata only; do not infer the current session from recency.", json!({"kind":{"type":"string","enum":["memory","skill","plan","session"]},"sourceId":{"type":"string","format":"uuid"},"nativeId":{"type":"string"},"query":{"type":"string","maxLength":200},"offset":{"type":"integer","minimum":0}}), vec!["kind"]),
-        ("preview_share", "Freeze one selected local snapshot and inspect its title, files, size, and token before an explicitly requested team share. For Pi, piScope counts saved entries and entries outside the current branch. The complete snapshot includes any hidden tool records and reasoning. Future turns are excluded.", json!({"kind":{"type":"string","enum":["memory","skill","plan","session"]},"resourceId":{"type":"string","format":"uuid"}}), vec!["kind","resourceId"]),
-        ("share_selected", "Publish the exact previewed snapshot only when the user explicitly asks to share or update it. For Pi, tell the user that project members with access will receive the complete tree and ask for consent unless the user explicitly authorized that scope. Automatic-sharing settings remain unchanged. Report the receipt status: published, queued, conflict, approval_required, or review_closed. For review_closed, report result.request.status (approved, rejected or stale).", json!({"previewToken":{"type":"string","format":"uuid"},"acknowledgedPiPreviewToken":{"type":"string","format":"uuid","description":"For a Pi session only, repeat this exact previewToken after the user authorizes sharing the complete frozen tree."}}), vec!["previewToken"]),
+        ("preview_share", "Freeze one selected local snapshot and inspect its title, files, size, and token before an explicitly requested team share. Check the preview format before sharing. Compact snapshots contain the readable conversation and any opted-in tool details. A Pi preview with piScope includes the complete saved tree, including hidden tool records and reasoning. Future turns are excluded.", json!({"kind":{"type":"string","enum":["memory","skill","plan","session"]},"resourceId":{"type":"string","format":"uuid"}}), vec!["kind","resourceId"]),
+        ("share_selected", "Publish the exact previewed snapshot only when the user explicitly asks to share or update it. If the Pi preview includes piScope, tell the user that team members with access will receive the complete tree and ask for consent unless the user explicitly authorized that scope. Automatic-sharing settings remain unchanged. Report the receipt status: published, queued, conflict, approval_required, or review_closed. For review_closed, report result.request.status (approved, rejected or stale).", json!({"previewToken":{"type":"string","format":"uuid"},"acknowledgedPiPreviewToken":{"type":"string","format":"uuid","description":"For a Pi session only, repeat this exact previewToken after the user authorizes sharing the complete frozen tree."}}), vec!["previewToken"]),
         ("list_local_skills", "Discover complete local, global agent, and cached shared skill packages on this machine. Shared cache may be stale; list_skills checks current shared access. Returns metadata and hashes, never publishes content.", json!({"sourceId":{"type":"string","format":"uuid"},"query":{"type":"string","maxLength":200},"offset":{"type":"integer","minimum":0,"maximum":2147483647}}), vec![]),
         ("install_skill", "Install a complete selected skill package into the selected project (Codex and Claude mirrors) or this machine's Codex or Claude skill home. Requires an explicit user installation request and the reviewed snapshotHash. Shared skills also require expectedRevision and fresh server authorization. Reinstalling matching content replaces the package directory. Differing existing skill directories are preserved.", json!({"skillId":{"type":"string","maxLength":128},"origin":{"type":"string","enum":["local","global","shared"]},"sourceId":{"type":"string","format":"uuid"},"target":{"type":"string","enum":["project","codex","claude"]},"snapshotHash":{"type":"string","maxLength":64},"expectedRevision":{"type":"integer","minimum":1}}), vec!["skillId","origin","target","snapshotHash"]),
         ("open_session", "Open one exact Orka session in Codex or Claude only when the current user explicitly asks to open it in the named tool. Pass its project and resource IDs from list_sessions or list_local_resources and the listed revision for a shared session. Uses this Mac's Orka session library and connected repository. Defaults to desktop. A different provider opens a new handoff composer on desktop. A terminal handoff can immediately send the initial prompt, so choose a terminal only when specifically requested. Do not retry an unconfirmed launch automatically.", json!({"resourceId":{"type":"string","format":"uuid"},"tool":{"type":"string","enum":["codex","claude"]},"destination":{"type":"string","enum":["desktop","terminal","warp","iterm2"]},"expectedRevision":{"type":"integer","minimum":0}}), vec!["resourceId","tool"]),
@@ -31,6 +34,10 @@ pub fn tools() -> Value {
         required_fields.extend(required);
         let annotations = tool_annotations(name);
         result.push(json!({"name":name,"title":annotations["title"],"annotations":annotations,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required_fields,"additionalProperties":false}}));
+    }
+    for tool in &mut result {
+        let name = tool["name"].as_str().unwrap_or_default().to_owned();
+        tool["outputSchema"] = output_schema::for_tool(&name).expect("Local tool output schema");
     }
     let shared: Vec<Value> = serde_json::from_str(include_str!("connector-tools.json"))
         .expect("Bundled connector catalog");
@@ -169,7 +176,8 @@ pub(crate) async fn call_session(
         .ok_or("Unknown Orka tool")?;
     validate(&tool["inputSchema"], arguments)?;
     if name == "get_connection_status" {
-        return plugin_connection::session_status(id, secret).map(envelope);
+        return plugin_connection::session_status(id, secret)
+            .and_then(|status| structured(name, status));
     }
     let shared: Vec<Value> = serde_json::from_str(include_str!("connector-tools.json"))
         .map_err(|_| "Invalid connector catalog")?;
@@ -264,7 +272,7 @@ pub(crate) async fn call_session(
             .await
         }?;
         binding.check_current()?;
-        Ok(envelope(result))
+        structured(name, result)
     }
     .await;
     crate::desktop_usage::connector_result(
@@ -291,6 +299,20 @@ async fn remote_tool(
     .await;
     binding.check_current()?;
     result
+}
+
+/// Envelope a result after checking it against the tool's advertised
+/// `outputSchema`, so a non-conforming payload surfaces as a tool error.
+fn structured(name: &str, value: Value) -> Result<Value> {
+    output_schema::check(name, &value)?;
+    Ok(envelope(value))
+}
+
+fn local_status(state: &str, reason: String) -> Value {
+    envelope(json!({
+        "state":state,"account":null,"serviceOrigin":null,
+        "reconnectRequired":false,"reason":reason
+    }))
 }
 
 fn envelope(value: Value) -> Value {
@@ -406,10 +428,7 @@ pub fn run() -> Result<()> {
                     Registration::Unavailable => Err(plugin_broker::UNAVAILABLE.into()),
                     Registration::Busy => {
                         if message["name"] == "get_connection_status" {
-                            Ok(envelope(json!({
-                                "state":"busy","account":null,"serviceOrigin":null,
-                                "reconnectRequired":false,"reason":BUSY
-                            })))
+                            Ok(local_status("busy", BUSY.into()))
                         } else {
                             Err(BUSY.into())
                         }
@@ -421,10 +440,7 @@ pub fn run() -> Result<()> {
                         if error == plugin_broker::UNAVAILABLE
                             && message["name"] == "get_connection_status" =>
                     {
-                        Ok(envelope(json!({
-                            "state":"unavailable","account":null,"serviceOrigin":null,
-                            "reconnectRequired":false,"reason":error
-                        })))
+                        Ok(local_status("unavailable", error))
                     }
                     Err(error) => {
                         Ok(json!({"isError":true,"content":[{"type":"text","text":error}]}))
@@ -487,3 +503,6 @@ fn register(message: &Value) -> Registration {
         Err(error) => Registration::Failed(error),
     }
 }
+
+#[cfg(test)]
+mod output_schema_tests;
