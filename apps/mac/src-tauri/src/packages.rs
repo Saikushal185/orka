@@ -53,6 +53,8 @@ pub fn safe_relative(raw: &str) -> Result<PathBuf> {
     {
         return Err("Unsafe relative path".into());
     }
+    #[cfg(windows)]
+    crate::windows_platform::validate_relative_path(raw).map_err(|error| error.to_string())?;
     Ok(p.into())
 }
 pub(crate) fn portable_relative(path: &Path) -> Result<String> {

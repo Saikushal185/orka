@@ -1,5 +1,4 @@
 use keyring::{credential::CredentialApi, Entry, Error, Result};
-use sha2::{Digest, Sha256};
 use std::{
     any::Any,
     ffi::OsStr,
@@ -25,11 +24,7 @@ const MAX_BLOB_BYTES: usize = MAX_SECRET_BYTES + 4096;
 const KEY: *const u16 = windows_sys::w!("Software\\Orka\\Credentials");
 
 pub(crate) fn credential(service: &str, name: &str) -> Entry {
-    let mut digest = Sha256::new();
-    digest.update(service.as_bytes());
-    digest.update([0]);
-    digest.update(name.as_bytes());
-    let scope = format!("{:x}", digest.finalize());
+    let scope = crate::db::digest(format!("{service}\0{name}").as_bytes());
     Entry::new_with_credential(Box::new(ProtectedCredential { scope }))
 }
 

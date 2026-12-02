@@ -14,12 +14,15 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
     Storage::FileSystem::{
-        GetFileInformationByHandle, GetVolumeInformationByHandleW, MoveFileExW,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FindClose, FindFirstFileW, GetDriveTypeW, GetFileInformationByHandle,
+        GetVolumeInformationByHandleW, MoveFileExW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING,
-        MOVEFILE_WRITE_THROUGH,
+        MOVEFILE_WRITE_THROUGH, WIN32_FIND_DATAW,
     },
+    System::WindowsProgramming::DRIVE_FIXED,
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
 
@@ -38,18 +41,70 @@ pub(crate) fn is_reparse_point(metadata: &Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-pub(crate) fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
-    let path = std::path::absolute(path)?;
-    if !matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-    ) {
+fn fixed_drive(path: &Path) -> io::Result<()> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Use a directory on a local NTFS drive",
+            "Use a local drive",
+        ));
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Use a local drive",
+        ));
+    };
+    let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
+    // The drive root is a fixed four-unit, NUL-terminated Windows path.
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Use a fixed local drive",
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_relative_path(relative: &str) -> io::Result<()> {
+    for part in relative.split('/') {
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
+        let stem = stem.to_ascii_uppercase();
+        let numbered_device = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
+        if part.is_empty()
+            || part.ends_with(['.', ' '])
+            || part.chars().any(|ch| {
+                ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*')
+            })
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || numbered_device
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unsupported Windows file name",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let path = std::path::absolute(path)?;
+    fixed_drive(&path)?;
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -99,6 +154,37 @@ pub(crate) fn opened_file_identity(file: &File) -> io::Result<(u64, u64)> {
     ))
 }
 
+fn check_destination(path: &Path, name: &OsStr) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_reparse_point(&metadata) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Destination is a reparse point",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let path = wide(path.as_os_str())?;
+    let mut data = WIN32_FIND_DATAW::default();
+    // The exact, wildcard-free path and output buffer remain available for the call.
+    let search = unsafe { FindFirstFileW(path.as_ptr(), &mut data) };
+    if search == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // This search handle owns a single result. Close it even if the name differs.
+    unsafe { FindClose(search) };
+    let actual = data.cFileName.into_iter().take_while(|unit| *unit != 0);
+    if !actual.eq(name.encode_wide()) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Windows path collides with an existing file name",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn persist_file(staged: NamedTempFile, destination: &Path) -> io::Result<()> {
     let parent = destination
         .parent()
@@ -108,23 +194,21 @@ pub(crate) fn persist_file(staged: NamedTempFile, destination: &Path) -> io::Res
     let name = destination
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing file name"))?;
+    if let Some(name) = name.to_str() {
+        validate_relative_path(name)?;
+    }
     // Canonicalize the parent so long paths use Windows extended-length syntax.
     // Keep the final name literal so replacement never follows a destination link.
     let destination = fs::canonicalize(parent)?.join(name);
-    match fs::symlink_metadata(&destination) {
-        Ok(metadata) if is_reparse_point(&metadata) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Destination is a reparse point",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let staged = staged.into_temp_path();
+    fixed_drive(&destination)?;
+    check_destination(&destination, name)?;
+    let mut staged = staged.into_temp_path();
     let source = wide(fs::canonicalize(&staged)?.as_os_str())?;
     let target = wide(destination.as_os_str())?;
+    // Remove tempfile's temporary file attribute before publishing persistent bytes.
+    if unsafe { SetFileAttributesW(source.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     // Both terminated paths remain allocated until the same-volume move returns.
     if unsafe {
         MoveFileExW(
@@ -136,6 +220,7 @@ pub(crate) fn persist_file(staged: NamedTempFile, destination: &Path) -> io::Res
     {
         return Err(io::Error::last_os_error());
     }
+    staged.disable_cleanup(true);
     Ok(())
 }
 
@@ -189,6 +274,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_windows_device_aliases_and_alternate_stream_names() {
+        for invalid in [
+            "folder/NUL.txt",
+            "LPT²",
+            "folder/test:stream",
+            "folder/name.",
+            "dir//file",
+            "dir/trailing ",
+        ] {
+            assert!(validate_relative_path(invalid).is_err(), "{invalid}");
+        }
+        validate_relative_path("folder/résumé draft.md").unwrap();
+    }
+
+    #[test]
     fn atomic_replace_preserves_bytes_while_destination_denies_delete() {
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("résumé cache");
@@ -206,6 +306,9 @@ mod tests {
         };
         assert!(persist_file(stage(b"first"), &target).is_err());
         drop(locked);
+        assert_eq!(fs::read(&target).unwrap(), b"initial");
+        let alias = directory.path().join("RÉSUMÉ CACHE");
+        assert!(persist_file(stage(b"case collision"), &alias).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"initial");
         persist_file(stage(b"second"), &target).unwrap();
         assert_eq!(fs::read(target).unwrap(), b"second");

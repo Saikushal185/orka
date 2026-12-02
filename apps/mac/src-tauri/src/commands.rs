@@ -439,6 +439,12 @@ pub fn rescan_project(project_id: String) -> Result<()> {
     Err("Scan retry queued. Allow Orka in macOS Login Items, or turn off background sync in Settings to run it while Orka is open.".into())
 }
 
+#[cfg(windows)]
+fn start_registered_agent() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 fn start_registered_agent() -> bool {
     #[cfg(debug_assertions)]
     if std::env::var_os("ORKA_TEST_HOME").is_some() {
