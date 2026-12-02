@@ -8,13 +8,15 @@ use std::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
+        process::CommandExt,
     },
     path::{Component, Path, Prefix},
+    process::Command,
     ptr::null,
 };
 use tempfile::NamedTempFile;
 use windows_sys::Win32::{
-    Foundation::INVALID_HANDLE_VALUE,
+    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     Storage::FileSystem::{
         FindClose, FindFirstFileW, GetDriveTypeW, GetFileInformationByHandle,
         GetVolumeInformationByHandleW, MoveFileExW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION,
@@ -22,7 +24,10 @@ use windows_sys::Win32::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING,
         MOVEFILE_WRITE_THROUGH, WIN32_FIND_DATAW,
     },
-    System::WindowsProgramming::DRIVE_FIXED,
+    System::{
+        Threading::{OpenProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, PROCESS_SYNCHRONIZE},
+        WindowsProgramming::DRIVE_FIXED,
+    },
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
 };
 
@@ -186,16 +191,7 @@ fn check_destination(path: &Path, name: &OsStr) -> io::Result<()> {
 }
 
 pub(crate) fn check_existing_name(path: &Path) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing file name"))?;
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent"))?;
-    let path = fs::canonicalize(parent)?.join(name);
-    fixed_drive(&path)?;
-    check_destination(&path, name)
+    prepared_destination(path).map(|_| ())
 }
 
 fn prepared_destination(destination: &Path) -> io::Result<std::path::PathBuf> {
@@ -257,6 +253,53 @@ pub(crate) fn publish_new_directory(
     Ok(())
 }
 
+fn cli_in_paths(
+    tool: &str,
+    directories: impl Iterator<Item = std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let name = format!("{tool}.exe");
+    // A direct PE executable keeps process arguments out of a command interpreter.
+    directories
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(&name))
+        .find(|candidate| candidate.is_file())
+}
+
+pub(crate) fn find_cli(tool: &str, home: &Path) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH");
+    let local_data = dirs::data_local_dir();
+    let package_links = local_data.map(|local| local.join("Microsoft/WinGet/Links"));
+    cli_in_paths(
+        tool,
+        std::iter::once(home.join(".local/bin"))
+            .chain(path.as_ref().into_iter().flat_map(std::env::split_paths))
+            .chain(package_links),
+    )
+}
+
+pub(crate) fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // Request only wait access. An inaccessible process is treated conservatively.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    let state = unsafe { WaitForSingleObject(process, 0) };
+    unsafe { CloseHandle(process) };
+    state != WAIT_OBJECT_0
+}
+
+pub(crate) fn launch_console(command: &mut Command) -> io::Result<()> {
+    let mut child = command.creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+    // The new terminal belongs to its user and can remain open when Orka closes.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 pub(crate) fn open_default(target: &OsStr) -> io::Result<()> {
     let target = wide(target)?;
     // Pass the target as a shell item. No executable arguments or command interpreter.
@@ -283,6 +326,25 @@ pub(crate) fn open_default(target: &OsStr) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn running_process_is_observable() {
+        assert!(process_alive(std::process::id()));
+        assert!(!process_alive(0));
+    }
+
+    #[test]
+    fn direct_cli_lookup_ignores_shell_wrappers() {
+        let directory = tempfile::tempdir().unwrap();
+        let wrapper = directory.path().join("fixture.cmd");
+        fs::write(&wrapper, b"wrapper").unwrap();
+        let directories = || std::iter::once(directory.path().to_path_buf());
+        assert!(cli_in_paths("fixture", directories()).is_none());
+
+        let executable = directory.path().join("fixture.exe");
+        fs::write(&executable, b"placeholder").unwrap();
+        assert_eq!(cli_in_paths("fixture", directories()), Some(executable));
+    }
 
     #[test]
     fn ntfs_identity_survives_edits_case_changes_and_reopen() {

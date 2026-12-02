@@ -479,8 +479,13 @@ fn main() {
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
+                #[cfg(target_os = "macos")]
                 if !settings_lifecycle::request(window.app_handle(), "close") {
                     let _ = window.hide();
+                }
+                #[cfg(not(target_os = "macos"))]
+                if !settings_lifecycle::request(window.app_handle(), "quit") {
+                    window.app_handle().exit(0);
                 }
             }
         })
