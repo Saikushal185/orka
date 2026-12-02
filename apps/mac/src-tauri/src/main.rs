@@ -37,6 +37,7 @@ mod plugin_connection;
 mod plugin_mcp;
 mod plugin_operations;
 mod plugin_process;
+#[cfg_attr(not(unix), path = "plugin_update_unavailable.rs")]
 mod plugin_update;
 mod profiles;
 mod projects;
