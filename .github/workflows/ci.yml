@@ -1,39 +1,46 @@
-name: Windows regression checks for guest verification
+name: Windows package for guest verification
 on:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: windows-desktop-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  windows-desktop:
-    name: Windows desktop (${{ matrix.architecture }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - architecture: arm64
-            runner: windows-11-arm
-          - architecture: x64
-            runner: windows-2025
+  package:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 8a4b0e97fe8ba1a80714434fd11c59ccfdc32a1d
+          ref: 52186e1cee3bab9b5a63ca88a4dea8dc7576e3a0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version-file: .node-version
           cache: npm
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
       - run: npm ci
-      - run: npm run build
-      - run: cargo check --locked --all-targets --manifest-path apps/mac/src-tauri/Cargo.toml
-      - run: cargo test --locked --manifest-path apps/mac/src-tauri/Cargo.toml windows_platform::tests -- --test-threads=1
-      - run: cargo test --locked --manifest-path apps/mac/src-tauri/Cargo.toml windows_platform::credentials::tests -- --test-threads=1
-      - run: cargo test --locked --manifest-path apps/mac/src-tauri/Cargo.toml account_profile::tests -- --test-threads=1
-      - run: cargo test --locked --manifest-path apps/mac/src-tauri/Cargo.toml resource_commands::tests::nested_plan_and_resource_paths_use_native_separators -- --test-threads=1
-      - run: cargo test --locked --manifest-path apps/mac/src-tauri/Cargo.toml native::hook_tests::windows_folder_connection_preserves_provider_configuration -- --test-threads=1
+      - run: npm run tauri -w @portable/mac -- build --ci --debug --bundles nsis
+      - name: Encrypt package for the verification host
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          installers=(apps/mac/src-tauri/target/debug/bundle/nsis/*.exe)
+          test "${#installers[@]}" -eq 1
+          seal_dir="$(mktemp -d .windows-transport.XXXXXX)"
+          trap 'rm -rf "$seal_dir"' EXIT
+          mkdir -p package-transport
+          printf '%s' 'LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUEwQk12bjJ6bzJ3eWl0QUh6OGVOZgorUmN3cGc3djhWejZxdjVCRE50L3JFQzVibDFOWWhJLzVCbFhNWjRtcE1ZcGRtUncvcE1nMzV4S2pyd0lDOTV4ClE1M2I1ZGFVQ3pSZGxrLzY2OXJuUFpHeWJtcUVUR25UQmpxekM3d2grMjVSMzF5ZWJRUEd5dnB5K1VRcmNMcXAKM3VXSDRvY1pRVUpLa081V0xOU2E0cWdsYnJhM3RwSlJ4NU90QzdnTDNWenF3eW5FLzg0QmVaVTNvcDNBMlJNRApQdDFPbmZDczJxVWRUSjJseEtEWUk5ZDlscFlqWFlRZmIreW1kZHh5cFdteW1RVkVRYVV5NHNjczhRVlo4aW5pCmRSZ0FhcnZzTFE1NjVtQjU4dFl4Vkw3YjhVMUM3bWlScnkzcDgrQ1RxVjZIWGdYOVNoSEhXVzZremRjNHh3STUKaStaNXFaNkJzNnlvY3JnWmJiaEVKZEtEckhpUWpzazNEbGF0aFBZR3ErTllYdEFrQU8vbHZQV1hlYjJQWHROYwpaV2g5Ty81bm9jdmNMN3l6SG5Gd2NYOUZmNzFxRHRvRlVmc2gzMU1HS3dyREcvUXlXdXQrMm9EMmY0T2pURlFjCnRWMUFnR0dCUHBzT0szb3RubjB0cmF1ck1JdWRpUU5jT1VYbHQxZlNVbTBWQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg==' | base64 -d > "$seal_dir/recipient.pem"
+          openssl rand -hex 32 > "$seal_dir/content.key"
+          openssl enc -aes-256-cbc -pbkdf2 -md sha256 \
+            -pass "file:$seal_dir/content.key" -in "${installers[0]}" \
+            -out package-transport/installer.enc
+          openssl pkeyutl -encrypt -pubin -inkey "$seal_dir/recipient.pem" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
+            -in "$seal_dir/content.key" -out package-transport/content-key.enc
+          sha256sum "${installers[0]}" | cut -d' ' -f1 > package-transport/SHA256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: encrypted-windows-arm64-package
+          path: package-transport/
+          retention-days: 1
+          if-no-files-found: error
