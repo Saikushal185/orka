@@ -38,6 +38,7 @@ mod plugin_mcp;
 mod plugin_operations;
 mod plugin_process;
 mod plugin_update;
+mod private_cloud;
 mod profiles;
 mod projects;
 mod repair;
@@ -60,6 +61,7 @@ mod sources;
 mod sync;
 mod sync_queue;
 mod sync_schedule;
+mod team_compact_session;
 #[cfg(all(test, unix))]
 mod tests;
 mod transcript;
@@ -122,6 +124,7 @@ fn main() {
         return;
     }
     if args.get(1).is_some_and(|a| a == "--orka-plugin") {
+        plugin_update::record_bridge();
         if let Err(error) = plugin_mcp::run() {
             eprintln!("{error}");
             std::process::exit(1);
@@ -317,6 +320,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    plugin_update::record_bridge();
     let mut context = tauri::generate_context!();
     if profiles::current() != "default" {
         for window in &mut context.config_mut().app.windows {
