@@ -55,7 +55,11 @@ import type {
 import { sourcePath } from "../projects/project-sources.js";
 import { isSnapshotSource, sourceName } from "../projects/source-label.js";
 import { skillReviewState } from "../skills/skill-review-state.js";
-import { useResourceActions, type Run } from "./use-resource-actions.js";
+import {
+  sessionTool,
+  useResourceActions,
+  type Run,
+} from "./use-resource-actions.js";
 import { QueuedUploadReview } from "../sharing/queued-upload-review.js";
 import { ArtifactLinkDialog } from "./artifact-link-dialog.js";
 import { BrowserHandoffDialog } from "../sharing/browser-handoff-dialog.js";
@@ -654,7 +658,7 @@ function ResourceMenuTarget({
       onSelect: () => context.request("share", resource),
     });
   if (resource.kind === "session") {
-    if (!oversized)
+    if (!oversized && sessionTool(resource.source))
       items.push({
         id: "launch",
         icon: GitForkIcon,
