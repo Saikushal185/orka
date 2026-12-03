@@ -79,7 +79,8 @@ fn credential() -> impl Strategy<Value = Credential> {
                 Just("API_KEY"),
                 Just("GITHUB_TOKEN"),
                 Just("db_password"),
-                Just("CLIENT_SECRET"),
+                Just("client-secret"),
+                Just("X-Api-Key"),
             ],
             prop_oneof![Just("="), Just(": "), Just(" = ")],
             alnum(12..=40),
@@ -93,7 +94,7 @@ fn credential() -> impl Strategy<Value = Credential> {
             alnum(12..=40),
         )
             .prop_map(|(name, body)| Credential {
-                text: format!("\n{{\"{name}\":\"{body}\"}}\n"),
+                text: format!("{{\"{name}\":\"{body}\"}}"),
                 secret: body,
             }),
     ]
@@ -164,15 +165,18 @@ proptest! {
     }
 
     /// #76: no recognized credential survives, wherever it sits in prose and
-    /// whether it is raw or JSON encoded.
+    /// whether it is raw or JSON encoded. An unmatched quote earlier on the
+    /// line, as in a pasted error message, must not hide it.
     #[test]
     fn a_recognized_credential_never_survives(
         before in prose(),
         after in prose(),
         credential in credential(),
+        stray_quote in any::<bool>(),
         encoded in any::<bool>(),
     ) {
-        let raw = format!("{before} {} {after}", credential.text);
+        let quote = if stray_quote { "\"" } else { "" };
+        let raw = format!("{before}{quote} {} {after}", credential.text);
         let input = if encoded { serde_json::to_string(&raw).unwrap() } else { raw };
         let output = SessionRedactor::text(&input);
         prop_assert!(!output.contains(&credential.secret), "{} -> {}", input, output);
