@@ -1153,3 +1153,95 @@ fn pin_backfill_only_sends_writes_for_supported_unpinned_sources() {
         .unwrap();
     });
 }
+
+#[test]
+fn create_checks_chosen_folders_before_the_project_exists() {
+    let f = Fixture::new();
+    let home = f.root.parent().unwrap().to_path_buf();
+    fs::create_dir_all(f.root.join(".git")).unwrap();
+    let other = home.join("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    let nested = other.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+
+    let found = sources::scan_project_folders(home.to_string_lossy().into()).unwrap();
+    let blocked: Vec<_> = found
+        .iter()
+        .map(|folder| (folder["name"].clone(), folder["blocked"].clone()))
+        .collect();
+    assert_eq!(
+        blocked,
+        [
+            (json!("other"), Value::Null),
+            (
+                json!("project"),
+                json!("A connected source folder already covers this location")
+            ),
+        ]
+    );
+
+    let path = |root: &std::path::Path| root.to_string_lossy().to_string();
+    let checked = sources::check_source_folders(vec![
+        path(&other),
+        path(&f.root),
+        "/".into(),
+        path(&nested),
+        path(&other),
+    ])
+    .unwrap();
+    let errors: Vec<_> = checked
+        .iter()
+        .map(|row| row["error"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        errors[1].as_deref(),
+        Some("A connected source folder already covers this location")
+    );
+    assert!(errors[2]
+        .as_deref()
+        .unwrap()
+        .contains("It is the top of the disk."));
+    assert_eq!(
+        errors[3].as_deref(),
+        Some("Choose independent folders; selected folders overlap")
+    );
+    assert_eq!(
+        errors[4].as_deref(),
+        Some("The same folder was selected more than once")
+    );
+    assert_eq!(
+        errors[0].as_deref(),
+        Some("Choose independent folders; selected folders overlap")
+    );
+    let clean = sources::check_source_folders(vec![path(&other)]).unwrap();
+    assert!(clean[0]["error"].is_null());
+}
+
+#[test]
+fn legacy_connect_applies_the_source_folder_rules() {
+    let f = Fixture::new();
+    let current = Uuid::new_v4().to_string();
+    db::upsert(&f.db, "projects", &current, &current,
+        &json!({"id":current,"name":"current","sources":[{"id":"s1","name":"project","path":f.root}]})).unwrap();
+    f.db.execute("DELETE FROM projects WHERE id<>?", [&current])
+        .unwrap();
+    let legacy = Uuid::new_v4().to_string();
+    db::upsert(
+        &f.db,
+        "projects",
+        &legacy,
+        &legacy,
+        &json!({"id":legacy,"name":"legacy"}),
+    )
+    .unwrap();
+
+    let broad = crate::commands::connect_project(legacy.clone(), "/".into()).unwrap_err();
+    assert!(broad.contains("It is the top of the disk."), "{broad}");
+    let nested = f.root.join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    assert_eq!(
+        crate::commands::connect_project(legacy.clone(), nested.to_string_lossy().into()),
+        Err("Another project already covers this folder".into())
+    );
+    assert!(crate::governance::project(&f.db, &legacy).unwrap()["path"].is_null());
+}
