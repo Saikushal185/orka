@@ -217,16 +217,26 @@ pub(crate) fn refresh(
     ensure_directory(&directory)?;
     let mut current = HashSet::new();
     let mut failures = Vec::new();
+    if sessions.len() >= 100000 {
+        failures.push("OpenCode session listing reached its limit".into());
+    }
     for session in sessions {
         let (Some(id), Some(cwd)) = (session["id"].as_str(), session["directory"].as_str()) else {
+            failures.push("Incomplete OpenCode session list entry".into());
             continue;
         };
-        if !crate::session_translation::opencode_session_id(id) || !relevant(Path::new(cwd)) {
+        if !crate::session_translation::opencode_session_id(id) || !Path::new(cwd).is_absolute() {
+            failures.push("Invalid OpenCode session list entry".into());
+            continue;
+        }
+        if !relevant(Path::new(cwd)) {
             continue;
         }
         current.insert(id.to_owned());
         let path = directory.join(format!("{id}.jsonl"));
-        if mirrored_update(&path).is_some_and(|updated| updated == session["updated"]) {
+        if mirrored_update(&path).is_some_and(|updated| updated == session["updated"])
+            && mirrored_cwd(&path).as_deref() == Some(Path::new(cwd))
+        {
             continue;
         }
         let exported = run(&binary, root, &["session", "export", "--standalone", id])
@@ -236,12 +246,20 @@ pub(crate) fn refresh(
             })
             .and_then(|export| records(&export));
         match exported {
-            Ok(records) if records[0]["id"] == id => {
+            Ok(records) if records[0]["id"] == id && records[0]["cwd"] == cwd => {
                 mirror(&directory, &records)?;
             }
-            Ok(_) => failures.push(format!("{id}: OpenCode exported a different session")),
+            Ok(_) => failures.push(format!(
+                "{id}: OpenCode exported a different session or directory"
+            )),
             Err(error) => failures.push(format!("{id}: {error}")),
         }
+    }
+    if !failures.is_empty() {
+        return Err(format!(
+            "Some OpenCode sessions could not be read: {}",
+            failures.join("; ")
+        ));
     }
     for entry in fs::read_dir(&directory).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
@@ -255,12 +273,6 @@ pub(crate) fn refresh(
         if !current.contains(id) && mirrored_cwd(&path).is_some_and(|cwd| relevant(&cwd)) {
             fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
-    }
-    if !failures.is_empty() {
-        return Err(format!(
-            "Some OpenCode sessions could not be read: {}",
-            failures.join("; ")
-        ));
     }
     db::set(db, &key, &json!({"source": source, "sessions": listed}))
 }
@@ -296,8 +308,9 @@ pub(crate) fn copy_export(records: &[Value], root: &Path) -> Result<Value> {
     info["id"] = json!(id);
     info["location"] = json!({"directory": root});
     if let Some(info) = info.as_object_mut() {
-        // Another person's share link and checkout do not belong to the copy.
-        for key in ["share", "parentID", "revert", "projectID"] {
+        // OpenCode requires projectID in the export and replaces it on import
+        // using the destination directory. Native lineage stays with the original.
+        for key in ["share", "parentID", "fork", "revert", "subpath"] {
             info.remove(key);
         }
     }

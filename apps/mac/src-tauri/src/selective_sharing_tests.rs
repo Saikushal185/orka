@@ -1461,6 +1461,18 @@ async fn opencode_session_discovery_mirrors_exports_and_queues_only_an_explicit_
     fs::write(&database, "333").unwrap();
     assert_eq!(opencode(&f).len(), 1);
     fs::remove_file(fixtures.join("fail")).unwrap();
+
+    // A malformed list entry and an export that moved between listing and
+    // export must leave the last good in-scope snapshot available.
+    let previous = fs::read(&mirror).unwrap();
+    fs::write(fixtures.join("list.json"), r#"[{"id":"ses_here1"}]"#).unwrap();
+    assert_eq!(opencode(&f).len(), 1);
+    assert_eq!(fs::read(&mirror).unwrap(), previous);
+    list(&[("ses_here1", &root, 3)]);
+    export("ses_here1", &elsewhere, 3, "Moved");
+    assert_eq!(opencode(&f).len(), 1);
+    assert_eq!(fs::read(&mirror).unwrap(), previous);
+
     list(&[]);
     assert!(opencode(&f).is_empty());
     assert!(!mirror.exists());
@@ -1578,6 +1590,23 @@ async fn antigravity_conversations_are_decoded_read_only_and_queue_only_an_expli
     assert!(fs::read_to_string(&mirror)
         .unwrap()
         .contains("Now add a test"));
+
+    // A missing step DB or a malformed tail cannot erase earlier good steps.
+    let previous = fs::read(&mirror).unwrap();
+    let data = home
+        .join(".gemini/antigravity-cli/conversations")
+        .join(format!("{here}.db"));
+    fs::remove_file(&data).unwrap();
+    assert_eq!(antigravity(&f).len(), 1);
+    assert_eq!(fs::read(&mirror).unwrap(), previous);
+    // The second case has valid outer framing and a truncated reply message.
+    for payload in [vec![0xff], message(&[(20, vec![0xff])])] {
+        longer.push((15, payload));
+        antigravity_steps(&home, "antigravity-cli", here, &longer);
+        assert_eq!(antigravity(&f).len(), 1);
+        assert_eq!(fs::read(&mirror).unwrap(), previous);
+        longer.pop();
+    }
 
     // An unreadable index keeps what was found; a conversation Antigravity no
     // longer lists leaves the catalog without touching the shared snapshot.

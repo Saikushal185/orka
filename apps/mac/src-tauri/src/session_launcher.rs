@@ -812,6 +812,10 @@ pub(crate) fn options_with(id: &str, host: &impl Host) -> Result<Vec<LaunchOptio
             if !installed {
                 continue;
             }
+            let compact_copy_reason = (tool == Tool::OpenCode && compact).then(|| {
+                "Copy the conversation to start a new OpenCode session with this context."
+                    .to_owned()
+            });
             let base_reason = folder
                 .as_ref()
                 .err()
@@ -833,13 +837,18 @@ pub(crate) fn options_with(id: &str, host: &impl Host) -> Result<Vec<LaunchOptio
                     tool.label()
                 ))
             } else {
-                base_reason.clone().or_else(|| snapshot_error.cloned())
+                compact_copy_reason
+                    .clone()
+                    .or_else(|| base_reason.clone())
+                    .or_else(|| snapshot_error.cloned())
             };
             let reason = base_reason.or_else(|| {
                 if tool == session.tool && existing.is_some() {
                     resume_error.clone()
                 } else {
-                    snapshot_error.cloned()
+                    compact_copy_reason
+                        .clone()
+                        .or_else(|| snapshot_error.cloned())
                 }
             });
             options.push(LaunchOption {

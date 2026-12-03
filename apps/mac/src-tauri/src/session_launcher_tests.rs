@@ -3325,7 +3325,7 @@ fn own_opencode_session_resumes_in_its_folder_and_forks_import_a_new_copy() {
         serde_json::from_slice(&fs::read(fixtures.join("import-0.json")).unwrap()).unwrap();
     assert_eq!(imported["info"]["id"], new_id);
     assert_eq!(imported["info"]["location"]["directory"], json!(root));
-    assert!(imported["info"].get("projectID").is_none());
+    assert_eq!(imported["info"]["projectID"], "p");
     assert_eq!(
         fs::read_to_string(fixtures.join("import-directory"))
             .unwrap()
