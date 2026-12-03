@@ -103,3 +103,7 @@ impl SessionRedactor {
         BEARER.replace_all(&text, "${1}[REDACTED]").into_owned()
     }
 }
+
+#[cfg(test)]
+#[path = "session_redaction_properties.rs"]
+mod properties;
