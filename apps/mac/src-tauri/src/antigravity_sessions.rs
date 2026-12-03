@@ -183,13 +183,15 @@ fn workspace(uris: &str, raw: Option<&[u8]>) -> Option<PathBuf> {
 /// Top-level conversations listed by every Antigravity summaries index. The
 /// indexes do not always agree on which surface owns a conversation, so each
 /// one is attributed to the data folder that actually holds its step file.
-pub(crate) fn conversations() -> Result<Vec<Conversation>> {
+fn conversations(unresolved: &mut HashSet<String>) -> Result<Vec<Conversation>> {
     let homes = homes()?;
     let mut found = HashMap::new();
     for (home, _) in &homes {
         let index = home.join("conversation_summaries.db");
-        if !fs::symlink_metadata(&index).is_ok_and(|meta| meta.is_file()) {
-            continue;
+        match fs::symlink_metadata(&index) {
+            Ok(meta) if meta.is_file() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return Err("Antigravity summaries unavailable".into()),
         }
         let db = read_only(&index)?;
         let mut statement = db
@@ -234,6 +236,7 @@ pub(crate) fn conversations() -> Result<Vec<Conversation>> {
                 owner,
                 workspace(uris.as_deref().unwrap_or_default(), raw.as_deref()),
             ) else {
+                unresolved.insert(id);
                 continue;
             };
             let title = title
@@ -284,7 +287,25 @@ pub(crate) fn records(conversation: &Conversation) -> Result<Vec<Value>> {
         .map_err(|e| e.to_string())?;
     for row in rows {
         let (index, kind, payload) = row.map_err(|e| e.to_string())?;
-        if let Some(record) = payload.and_then(|payload| step(index, kind, &payload)) {
+        let Some(payload) = payload else {
+            if matches!(kind, USER_INPUT | PLANNER_RESPONSE) {
+                return Err("Incomplete Antigravity conversation step".into());
+            }
+            continue;
+        };
+        let decoded = fields(&payload).ok_or("Unreadable Antigravity step")?;
+        let envelope = match kind {
+            USER_INPUT => Some(19),
+            PLANNER_RESPONSE => Some(20),
+            _ => None,
+        };
+        if envelope
+            .and_then(|key| decoded.iter().find(|(field, _)| *field == key))
+            .is_some_and(|(_, content)| fields(content).is_none())
+        {
+            return Err("Unreadable Antigravity conversation step".into());
+        }
+        if let Some(record) = step(index, kind, &payload) {
             records.push(record);
         }
     }
@@ -330,13 +351,13 @@ fn ensure_directory(directory: &Path) -> Result<()> {
 /// Antigravity no longer lists leave the mirror; a listing failure removes
 /// nothing.
 pub(crate) fn refresh(db: &rusqlite::Connection, relevant: &dyn Fn(&Path) -> bool) -> Result<()> {
-    let listed = conversations()?;
+    let mut current = HashSet::new();
+    let listed = conversations(&mut current)?;
     if listed.is_empty() && !directory()?.is_dir() {
         return Ok(());
     }
     let directory = directory()?;
     ensure_directory(&directory)?;
-    let mut current = HashSet::new();
     let mut failures = Vec::new();
     for conversation in listed.iter().filter(|c| relevant(&c.cwd)) {
         current.insert(conversation.id.clone());

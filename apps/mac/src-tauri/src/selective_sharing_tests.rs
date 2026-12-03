@@ -1633,6 +1633,23 @@ async fn antigravity_conversations_are_decoded_read_only_and_queue_only_an_expli
         .unwrap()
         .contains("Now add a test"));
 
+    // A missing step DB or a malformed tail cannot erase earlier good steps.
+    let previous = fs::read(&mirror).unwrap();
+    let data = home
+        .join(".gemini/antigravity-cli/conversations")
+        .join(format!("{here}.db"));
+    fs::remove_file(&data).unwrap();
+    assert_eq!(antigravity(&f).len(), 1);
+    assert_eq!(fs::read(&mirror).unwrap(), previous);
+    // The second case has valid outer framing and a truncated reply message.
+    for payload in [vec![0xff], message(&[(20, vec![0xff])])] {
+        longer.push((15, payload));
+        antigravity_steps(&home, "antigravity-cli", here, &longer);
+        assert_eq!(antigravity(&f).len(), 1);
+        assert_eq!(fs::read(&mirror).unwrap(), previous);
+        longer.pop();
+    }
+
     // An unreadable index keeps what was found; a conversation Antigravity no
     // longer lists leaves the catalog without touching the shared snapshot.
     let index = home.join(".gemini/antigravity/conversation_summaries.db");
