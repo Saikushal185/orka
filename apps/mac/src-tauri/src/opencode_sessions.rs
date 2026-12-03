@@ -308,8 +308,9 @@ pub(crate) fn copy_export(records: &[Value], root: &Path) -> Result<Value> {
     info["id"] = json!(id);
     info["location"] = json!({"directory": root});
     if let Some(info) = info.as_object_mut() {
-        // Another person's share link and checkout do not belong to the copy.
-        for key in ["share", "parentID", "revert", "projectID"] {
+        // OpenCode requires projectID in the export and replaces it on import
+        // using the destination directory. Native lineage stays with the original.
+        for key in ["share", "parentID", "fork", "revert", "subpath"] {
             info.remove(key);
         }
     }
