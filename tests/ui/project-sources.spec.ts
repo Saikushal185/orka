@@ -95,7 +95,22 @@ async function fixture(page: Page, names = ["desktop", "backend"]) {
             return [
               { name: "desktop", path: "/new/desktop" },
               { name: "backend", path: "/new/backend" },
+              {
+                name: "other",
+                path: "/new/other",
+                blocked:
+                  "A connected source folder already covers this location",
+              },
             ];
+          if (command === "check_source_folders")
+            return (args.paths as string[]).map((path) => ({
+              path,
+              error: (
+                window as unknown as { blockedPaths?: string[] }
+              ).blockedPaths?.includes(path)
+                ? "A connected source folder already covers this location"
+                : null,
+            }));
           if (command === "cloud_action") return { id: "created" };
           if (command === "inspect_resource")
             return { content: "Skill description", previous: null, paths: [] };
@@ -206,6 +221,47 @@ for (const viewport of [
     ).toEqual({ id: "created", paths: ["/new/desktop", "/new/backend"] });
   });
 }
+
+test("Create refuses folders another project covers before creating the project", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.getByRole("button", { name: "Add project", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("textbox", { name: "Project name" })
+    .fill("Product workspace");
+  await dialog.getByRole("button", { name: "Scan parent folder" }).click();
+  const covered = dialog.getByRole("checkbox", { name: /other.*\/new\/other/ });
+  await expect(covered).toBeDisabled();
+  await expect(covered).not.toBeChecked();
+  await expect(
+    dialog.getByText("A connected source folder already covers this location"),
+  ).toBeVisible();
+
+  await dialog.getByRole("checkbox", { name: /desktop/ }).check();
+  await dialog.getByRole("checkbox", { name: /backend/ }).check();
+  await page.evaluate(() =>
+    Object.assign(window, { blockedPaths: ["/new/backend"] }),
+  );
+  await dialog
+    .getByRole("button", { name: "Create project", exact: true })
+    .click();
+  await expect(
+    page.getByText(
+      "backend: A connected source folder already covers this location",
+    ),
+  ).toBeVisible();
+  await expect(dialog).toBeVisible();
+  const commands = await page.evaluate(() =>
+    (
+      window as unknown as { sourceCalls: { command: string }[] }
+    ).sourceCalls.map((call) => call.command),
+  );
+  expect(commands).toContain("check_source_folders");
+  expect(commands).not.toContain("cloud_action");
+  expect(commands).not.toContain("connect_project_sources");
+});
 
 test("repository filters distinguish same-path resources and remain clearable", async ({
   page,
