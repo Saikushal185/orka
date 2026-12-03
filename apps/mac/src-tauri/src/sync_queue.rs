@@ -513,6 +513,14 @@ impl SyncQueue {
                     [project],
                 ))?;
                 if project == WORKSPACE {
+                    // The service answered, so jobs that only waited on the
+                    // outage run now instead of at the held retry time.
+                    if let Some(held) = db::get(&tx, OUTAGE)?["notBefore"].as_i64() {
+                        sql(tx.execute(
+                            "UPDATE sync_queue SET not_before=?1, attempts=0 WHERE not_before=?2",
+                            params![now, held],
+                        ))?;
+                    }
                     sql(tx.execute("DELETE FROM meta WHERE key=?", [OUTAGE]))?;
                 }
                 if matches!(result, Ok(Outcome::Synced | Outcome::Captured)) {
@@ -1204,6 +1212,7 @@ mod tests {
         let mut queue = SyncQueue::new(0);
         let interval = interval();
         SyncQueue::enqueue(&db, "a", Priority::Local, "local", 0).unwrap();
+        SyncQueue::enqueue(&db, "c", Priority::Local, "local", 0).unwrap();
         let job = SyncQueue::claim(&db, 0).unwrap().unwrap();
         queue
             .settle(
@@ -1220,6 +1229,15 @@ mod tests {
             .settle(&db, job, &Ok(Outcome::Synced), 2, &interval)
             .unwrap();
         assert!(db::get(&db, OUTAGE).unwrap().is_null());
+        assert_eq!(
+            rows(&db)
+                .iter()
+                .map(|job| (job.project.as_str(), job.not_before, job.attempts))
+                .collect::<Vec<_>>(),
+            [("a", 2, 0), ("c", 2, 0)],
+            "jobs held only by the outage run once the service answers"
+        );
+        db.execute("DELETE FROM sync_queue", []).unwrap();
         SyncQueue::enqueue(&db, "b", Priority::Local, "indexer", 3).unwrap();
         let job = SyncQueue::next(&db, 3).unwrap().unwrap();
         assert_eq!((job.project.as_str(), job.attempts), ("b", 0));
