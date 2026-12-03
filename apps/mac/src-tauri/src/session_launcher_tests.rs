@@ -3425,7 +3425,8 @@ fn antigravity_conversations_continue_in_a_new_cli_conversation_from_a_markdown_
     let opened =
         session_launcher::resume_with(resource_id, Tool::Antigravity, Destination::Terminal, &host)
             .unwrap();
-    assert_eq!(opened["opened"], true);
+    assert_eq!(opened["opened"], false);
+    assert_eq!(opened["launchRequested"], true);
     let handoff = PathBuf::from(opened["handoff"].as_str().unwrap());
     assert!(handoff.starts_with(root.join(".orka/handoffs")));
     let context = fs::read_to_string(&handoff).unwrap();
@@ -3442,6 +3443,43 @@ fn antigravity_conversations_continue_in_a_new_cli_conversation_from_a_markdown_
         .unwrap()
         .contains(&handoff.display().to_string()));
     assert!(host.forks.borrow().is_empty());
+
+    let failed = FakeHost {
+        fail: true,
+        ..FakeHost::default()
+    };
+    assert_eq!(
+        session_launcher::resume_with(
+            resource_id,
+            Tool::Antigravity,
+            Destination::Terminal,
+            &failed
+        )
+        .unwrap_err(),
+        "Launch failed"
+    );
+    let manual = FakeHost {
+        manual: true,
+        ..FakeHost::default()
+    };
+    let pending =
+        session_launcher::resume_with(resource_id, Tool::Antigravity, Destination::Warp, &manual)
+            .unwrap();
+    assert_eq!(pending["opened"], false);
+    assert_eq!(pending["launchRequested"], false);
+    assert!(pending["manualCommand"].is_string());
+    assert_eq!(pending["handoff"], opened["handoff"]);
+    assert_eq!(fs::read_to_string(&handoff).unwrap(), context);
+
+    let awaiting_confirmation =
+        session_launcher::resume_with(resource_id, Tool::Antigravity, Destination::Iterm2, &host)
+            .unwrap();
+    assert_eq!(awaiting_confirmation["opened"], false);
+    assert_eq!(awaiting_confirmation["launchRequested"], false);
+    assert!(awaiting_confirmation["instruction"]
+        .as_str()
+        .unwrap()
+        .contains("Review the command in iTerm2"));
 
     // Continuing again reuses the same handoff file for unchanged context.
     let again =

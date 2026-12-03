@@ -1565,6 +1565,21 @@ fn launch_checked(
                 &root,
                 binary.as_deref(),
             )?;
+            if tool == Tool::Antigravity {
+                return Ok(json!({
+                    "opened": false,
+                    "launchRequested": manual.is_none() && destination != Destination::Iterm2,
+                    "manualCommand": manual,
+                    "destinationLabel": destination.label(tool),
+                    "handoff": path,
+                    "instruction": if destination == Destination::Iterm2 {
+                        "Review the command in iTerm2. Running it requests a new Antigravity conversation."
+                            .into()
+                    } else {
+                        format!("Requested a new Antigravity conversation in {}. Check the terminal for startup or errors.", destination.label(tool))
+                    },
+                }));
+            }
             return Ok(
                 json!({"opened":manual.is_none(),"manualCommand":manual,"destinationLabel":destination.label(tool),"handoff":path,"instruction":if destination == Destination::Iterm2 {
                 format!("Review the command in iTerm2. Running it starts a new {} conversation with context immediately.", tool.cli_label())
