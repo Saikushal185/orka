@@ -1461,6 +1461,18 @@ async fn opencode_session_discovery_mirrors_exports_and_queues_only_an_explicit_
     fs::write(&database, "333").unwrap();
     assert_eq!(opencode(&f).len(), 1);
     fs::remove_file(fixtures.join("fail")).unwrap();
+
+    // A malformed list entry and an export that moved between listing and
+    // export must leave the last good in-scope snapshot available.
+    let previous = fs::read(&mirror).unwrap();
+    fs::write(fixtures.join("list.json"), r#"[{"id":"ses_here1"}]"#).unwrap();
+    assert_eq!(opencode(&f).len(), 1);
+    assert_eq!(fs::read(&mirror).unwrap(), previous);
+    list(&[("ses_here1", &root, 3)]);
+    export("ses_here1", &elsewhere, 3, "Moved");
+    assert_eq!(opencode(&f).len(), 1);
+    assert_eq!(fs::read(&mirror).unwrap(), previous);
+
     list(&[]);
     assert!(opencode(&f).is_empty());
     assert!(!mirror.exists());
