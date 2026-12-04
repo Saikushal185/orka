@@ -15,19 +15,33 @@ use std::{
 };
 use uuid::Uuid;
 pub fn binary(tool: &str) -> Result<PathBuf> {
+    installed(tool)?
+        .into_iter()
+        .next()
+        .ok_or(format!("Install {tool} to enable native sessions"))
+}
+
+/// Every installed executable for `tool`, most preferred first.
+pub(crate) fn installed(tool: &str) -> Result<Vec<PathBuf>> {
     if !["codex", "claude", "pi", "opencode", "antigravity"].contains(&tool) {
         return Err("Unknown tool".into());
     }
     let executable = if tool == "antigravity" { "agy" } else { tool };
-    let mut candidates = vec![
-        db::home()?.join(".local/bin").join(executable),
+    let home = db::home()?;
+    let mut candidates = Vec::new();
+    if tool == "opencode" {
+        // OpenCode's installer updates this copy. A package manager copy in a
+        // fixed folder below can be much older.
+        candidates.push(home.join(".opencode/bin/opencode"));
+    }
+    candidates.extend([
+        home.join(".local/bin").join(executable),
         PathBuf::from("/opt/homebrew/bin").join(executable),
         PathBuf::from("/usr/local/bin").join(executable),
-    ];
+    ]);
     if let Some(path) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&path).map(|p| p.join(executable)));
     }
-    let home = db::home()?;
     for directory in [
         ".volta/bin",
         ".npm-global/bin",
@@ -40,9 +54,6 @@ pub fn binary(tool: &str) -> Result<PathBuf> {
     }
     if tool == "claude" {
         candidates.push(home.join(".claude/local/claude"));
-    }
-    if tool == "opencode" {
-        candidates.push(home.join(".opencode/bin/opencode"));
     }
     if let Ok(entries) = fs::read_dir(home.join(".nvm/versions/node")) {
         let mut versions: Vec<_> = entries
@@ -65,14 +76,16 @@ pub fn binary(tool: &str) -> Result<PathBuf> {
             candidates.push(applications.join("ChatGPT.app/Contents/Resources/codex"));
         }
     }
-    candidates
+    let mut seen = std::collections::HashSet::new();
+    Ok(candidates
         .into_iter()
-        .find(|p| {
+        .filter(|p| {
             use std::os::unix::fs::PermissionsExt;
             fs::metadata(p)
                 .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         })
-        .ok_or(format!("Install {tool} to enable native sessions"))
+        .filter(|p| seen.insert(p.clone()))
+        .collect())
 }
 pub(crate) fn cli_path(binary: &Path) -> std::ffi::OsString {
     let mut paths = vec![binary

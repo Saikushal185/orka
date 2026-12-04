@@ -3260,6 +3260,31 @@ esac
 }
 
 #[test]
+fn opening_an_opencode_session_skips_an_older_copy_found_first() {
+    let f = Fixture::new();
+    let older = f._home.path().join(".opencode/bin/opencode");
+    fs::create_dir_all(older.parent().unwrap()).unwrap();
+    fs::write(&older, "#!/bin/sh\nprintf '%s\\n' '-s, --session'\n").unwrap();
+    fs::set_permissions(&older, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = session_launcher::cli(Tool::OpenCode, false).unwrap_err();
+    assert_eq!(error, "Install OpenCode 2.4 or later to open sessions.");
+
+    let (fixtures, _restore) = fake_opencode(f._home.path());
+    let current = fixtures.join("opencode");
+    let mut script = fs::read_to_string(&current).unwrap();
+    script = script.replacen(
+        "set -e\n",
+        "set -e\n[ \"$1\" = --help ] && exec echo '--session --standalone'\n",
+        1,
+    );
+    fs::write(&current, script).unwrap();
+    assert_eq!(
+        session_launcher::cli(Tool::OpenCode, false).unwrap(),
+        current
+    );
+}
+
+#[test]
 fn own_opencode_session_resumes_in_its_folder_and_forks_import_a_new_copy() {
     let f = Fixture::new();
     let (fixtures, _restore) = fake_opencode(f._home.path());
