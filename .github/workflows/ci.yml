@@ -59,7 +59,7 @@ jobs:
         run: |
           if git diff --name-only "$BASE"...HEAD -- 'apps/mac/src/*.tsx' 'apps/mac/src/*.css' | grep -q .; then
             grep -Eq '^Design tier: (A|B|C)\b' <<< "$BODY" || {
-              echo "::error::Renderer files changed. Add 'Design tier: A', 'B' or 'C' to the description (docs/design-system/design-gate.md)."
+              echo "::error::Renderer files changed. Add 'Design tier: A', 'B' or 'C' to the description: A uses only existing tokens and components, B adds a screen, state or primary copy from them, C adds a token, shared component or pattern, or raises a design baseline."
               exit 1
             }
           fi

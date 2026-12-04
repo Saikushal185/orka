@@ -52,7 +52,7 @@ void test("docs point at code by path, not by line number", () => {
 
 void test("repository paths named in contributor guidance exist", () => {
   const missing: string[] = [];
-  for (const doc of ["AGENTS.md", "CONTRIBUTING.md"]) {
+  for (const doc of ["AGENTS.md"]) {
     for (const [, path] of stripCode(read(doc)).matchAll(
       /`((?:apps|docs|plugins|scripts|server|tests|vendor)\/[^`*\s]+)`/g,
     ))

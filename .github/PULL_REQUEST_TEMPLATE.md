@@ -2,7 +2,7 @@
 
 Describe the problem and resulting behavior.
 
-Design tier: <!-- A, B or C, required when apps/mac/src changes; see docs/design-system/design-gate.md -->
+Design tier: <!-- Required when apps/mac/src changes. A: only existing tokens and components. B: a new screen, state or primary copy built from them; add before and after captures. C: a new or changed token, shared component or pattern, or a raised design baseline; the design owner decides. -->
 
 ## Verification
 
