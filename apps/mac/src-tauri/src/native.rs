@@ -28,19 +28,29 @@ pub(crate) fn installed(tool: &str) -> Result<Vec<PathBuf>> {
     }
     let executable = if tool == "antigravity" { "agy" } else { tool };
     let home = db::home()?;
-    let mut candidates = Vec::new();
-    if tool == "opencode" {
-        // OpenCode's installer updates this copy. A package manager copy in a
-        // fixed folder below can be much older.
-        candidates.push(home.join(".opencode/bin/opencode"));
-    }
-    candidates.extend([
+    let fixed = [
         home.join(".local/bin").join(executable),
         PathBuf::from("/opt/homebrew/bin").join(executable),
         PathBuf::from("/usr/local/bin").join(executable),
-    ]);
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|p| p.join(executable)));
+    ];
+    let listed: Vec<_> = std::env::var_os("PATH")
+        .map(|path| {
+            std::env::split_paths(&path)
+                .map(|p| p.join(executable))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut candidates = Vec::new();
+    if tool == "opencode" {
+        // OpenCode's installer updates its own copy, and PATH reflects the
+        // user's choice. A package manager copy in a fixed folder can be much
+        // older.
+        candidates.push(home.join(".opencode/bin/opencode"));
+        candidates.extend(listed);
+        candidates.extend(fixed);
+    } else {
+        candidates.extend(fixed);
+        candidates.extend(listed);
     }
     for directory in [
         ".volta/bin",

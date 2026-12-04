@@ -72,12 +72,22 @@ fn first_supported(candidates: Vec<PathBuf>) -> Option<PathBuf> {
 }
 
 /// OpenCode 2.4 added `--standalone`, which keeps Orka off OpenCode's
-/// background service, and `--session` for opening a session. The answer is
-/// cached until the executable changes.
+/// background service, and `--session` for opening a session. A completed
+/// answer is cached until the executable is replaced or changed.
 fn supported(binary: &Path) -> bool {
     static CHECKED: Mutex<Option<HashMap<PathBuf, (Value, bool)>>> = Mutex::new(None);
     let state = fs::metadata(binary)
-        .map(|meta| json!([meta.len(), meta.modified().ok()]))
+        .map(|meta| {
+            use std::os::unix::fs::MetadataExt;
+            json!([
+                meta.ino(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec()
+            ])
+        })
         .unwrap_or(Value::Null);
     let cached = CHECKED.lock().ok().and_then(|checked| {
         checked
@@ -89,16 +99,27 @@ fn supported(binary: &Path) -> bool {
     if let Some(ok) = cached {
         return ok;
     }
-    let ok = run(binary, Path::new("/"), &["--help"]).is_ok_and(|help| {
-        let help = String::from_utf8_lossy(&help);
-        help.contains("--session") && help.contains("--standalone")
-    });
+    // A launch that fails or times out is checked again next time.
+    let Ok(help) = run(binary, Path::new("/"), &["--help"]) else {
+        return false;
+    };
+    let help = String::from_utf8_lossy(&help);
+    let ok = help.contains("--session") && help.contains("--standalone");
     if let Ok(mut checked) = CHECKED.lock() {
         checked
             .get_or_insert_with(HashMap::new)
             .insert(binary.to_path_buf(), (state, ok));
     }
     ok
+}
+
+/// Whether only copies too old for Orka are installed.
+fn only_unsupported() -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ORKA_TEST_HOME").is_some() {
+        return false;
+    }
+    crate::native::installed("opencode").is_ok_and(|found| !found.is_empty())
 }
 
 fn run(binary: &Path, cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -219,6 +240,9 @@ pub(crate) fn refresh(
     relevant: &dyn Fn(&Path) -> bool,
 ) -> Result<()> {
     let Some(binary) = binary() else {
+        if only_unsupported() {
+            return Err("Install OpenCode 2.4 or later to list its sessions.".into());
+        }
         return Ok(());
     };
     let directory = directory()?;
@@ -469,18 +493,25 @@ mod tests {
     }
 
     #[test]
-    fn the_opencode_installer_copy_is_searched_before_package_manager_folders() {
+    fn the_opencode_installer_copy_and_path_are_searched_before_package_manager_folders() {
+        let _lock = crate::tests::SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let installer = home.path().join(".opencode/bin");
         let local = home.path().join(".local/bin");
         let listed = home.path().join("listed");
         for directory in [&installer, &local, &listed] {
             fs::create_dir_all(directory).unwrap();
-            fake_cli(directory, "opencode", "--session --standalone");
         }
+        let old = fake_cli(&installer, "opencode", "-s, --session");
+        let current = fake_cli(&listed, "opencode", "--session --standalone");
+        fake_cli(&local, "opencode", "--session --standalone");
         let saved = (std::env::var_os("ORKA_TEST_HOME"), std::env::var_os("PATH"));
+        let mut path = vec![listed.clone(), installer.clone()];
+        path.extend(saved.1.iter().flat_map(std::env::split_paths));
         std::env::set_var("ORKA_TEST_HOME", home.path());
-        std::env::set_var("PATH", std::env::join_paths([&listed, &installer]).unwrap());
+        std::env::set_var("PATH", std::env::join_paths(path).unwrap());
         let found = crate::native::installed("opencode");
         for (key, value) in [("ORKA_TEST_HOME", saved.0), ("PATH", saved.1)] {
             match value {
@@ -489,16 +520,12 @@ mod tests {
             }
         }
         let found = found.unwrap();
-        let position = |path: PathBuf| found.iter().position(|found| *found == path).unwrap();
-        assert_eq!(position(installer.join("opencode")), 0);
-        assert!(position(local.join("opencode")) < position(listed.join("opencode")));
-        assert_eq!(
-            found
-                .iter()
-                .filter(|path| path.starts_with(&installer))
-                .count(),
-            1
-        );
+        let position = |path: &Path| found.iter().position(|found| found == path).unwrap();
+        assert_eq!(position(&old), 0);
+        assert!(position(&current) < position(&local.join("opencode")));
+        assert_eq!(found.iter().filter(|path| **path == old).count(), 1);
+        // The older installer copy is skipped for the next copy on PATH.
+        assert_eq!(first_supported(found), Some(current));
     }
 
     #[test]
@@ -529,6 +556,21 @@ mod tests {
             "--session --standalone and more help text",
         );
         assert_eq!(first_supported(vec![old.clone(), current]), Some(old));
+        // A copy that failed to start is checked again instead of staying hidden.
+        let ready = directory.path().join("ready");
+        let blocked = directory.path().join("blocked");
+        fs::write(
+            &blocked,
+            format!(
+                "#!/bin/sh\n[ -f '{}' ] || exit 1\necho '--session --standalone'\n",
+                ready.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(first_supported(vec![blocked.clone()]), None);
+        fs::write(&ready, "").unwrap();
+        assert_eq!(first_supported(vec![blocked.clone()]), Some(blocked));
     }
 
     fn export() -> Value {
