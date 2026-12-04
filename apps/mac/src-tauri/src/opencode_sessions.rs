@@ -5,12 +5,13 @@
 use crate::db::{self, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::Read,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -49,13 +50,48 @@ fn fingerprint() -> Result<Value> {
     Ok(json!(parts))
 }
 
-fn binary() -> Option<PathBuf> {
+pub(crate) fn binary() -> Option<PathBuf> {
     #[cfg(debug_assertions)]
     if std::env::var_os("ORKA_TEST_HOME").is_some() {
         // Tests never read the developer's own OpenCode history.
         return std::env::var_os("ORKA_TEST_OPENCODE").map(PathBuf::from);
     }
-    crate::native::binary("opencode").ok()
+    first_supported(crate::native::installed("opencode").ok()?)
+}
+
+/// An older OpenCode earlier in the search order must not hide a newer one.
+fn first_supported(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|binary| supported(binary))
+}
+
+/// OpenCode 2.4 added `--standalone`, which keeps Orka off OpenCode's
+/// background service, and `--session` for opening a session. The answer is
+/// cached until the executable changes.
+fn supported(binary: &Path) -> bool {
+    static CHECKED: Mutex<Option<HashMap<PathBuf, (Value, bool)>>> = Mutex::new(None);
+    let state = fs::metadata(binary)
+        .map(|meta| json!([meta.len(), meta.modified().ok()]))
+        .unwrap_or(Value::Null);
+    let cached = CHECKED.lock().ok().and_then(|checked| {
+        checked
+            .as_ref()?
+            .get(binary)
+            .filter(|(seen, _)| *seen == state)
+            .map(|(_, ok)| *ok)
+    });
+    if let Some(ok) = cached {
+        return ok;
+    }
+    let ok = run(binary, Path::new("/"), &["--help"]).is_ok_and(|help| {
+        let help = String::from_utf8_lossy(&help);
+        help.contains("--session") && help.contains("--standalone")
+    });
+    if let Ok(mut checked) = CHECKED.lock() {
+        checked
+            .get_or_insert_with(HashMap::new)
+            .insert(binary.to_path_buf(), (state, ok));
+    }
+    ok
 }
 
 fn run(binary: &Path, cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -271,6 +307,76 @@ pub(crate) fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_cli(directory: &Path, name: &str, help: &str) -> PathBuf {
+        let path = directory.join(name);
+        fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{help}'\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_opencode_installer_copy_is_searched_before_package_manager_folders() {
+        let home = tempfile::tempdir().unwrap();
+        let installer = home.path().join(".opencode/bin");
+        let local = home.path().join(".local/bin");
+        let listed = home.path().join("listed");
+        for directory in [&installer, &local, &listed] {
+            fs::create_dir_all(directory).unwrap();
+            fake_cli(directory, "opencode", "--session --standalone");
+        }
+        let saved = (std::env::var_os("ORKA_TEST_HOME"), std::env::var_os("PATH"));
+        std::env::set_var("ORKA_TEST_HOME", home.path());
+        std::env::set_var("PATH", std::env::join_paths([&listed, &installer]).unwrap());
+        let found = crate::native::installed("opencode");
+        for (key, value) in [("ORKA_TEST_HOME", saved.0), ("PATH", saved.1)] {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let found = found.unwrap();
+        let position = |path: PathBuf| found.iter().position(|found| *found == path).unwrap();
+        assert_eq!(position(installer.join("opencode")), 0);
+        assert!(position(local.join("opencode")) < position(listed.join("opencode")));
+        assert_eq!(
+            found
+                .iter()
+                .filter(|path| path.starts_with(&installer))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_older_opencode_earlier_in_the_search_does_not_hide_a_supported_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = fake_cli(
+            directory.path(),
+            "old",
+            "-s, --session  session id to continue",
+        );
+        let current = fake_cli(
+            directory.path(),
+            "current",
+            "--session, -s string  Session ID --standalone  Run with a private server",
+        );
+        let broken = directory.path().join("broken");
+        fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            first_supported(vec![broken.clone(), old.clone(), current.clone()]),
+            Some(current.clone())
+        );
+        assert_eq!(first_supported(vec![old.clone(), broken]), None);
+        // Upgrading a copy in place is noticed despite the cached answer.
+        fake_cli(
+            directory.path(),
+            "old",
+            "--session --standalone and more help text",
+        );
+        assert_eq!(first_supported(vec![old.clone(), current]), Some(old));
+    }
 
     fn export() -> Value {
         json!({
