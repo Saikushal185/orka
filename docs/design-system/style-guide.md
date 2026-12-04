@@ -111,7 +111,7 @@ The desktop is the instrument. A person has it open for hours next to their edit
 
 ## Type
 
-Inter Variable for everything. IBM Plex Mono for code and identifiers only. The full scale is in `docs/design-system/typography.md`.
+Inter Variable for everything. IBM Plex Mono for code and identifiers only. The scale is the `--text-*` and `--*-line-height` tokens in `apps/mac/src/design-system.css`.
 
 - 14px is the default. 12px for supporting text. 10px only for compact metadata. There is no 9, 11, 13 or 15. `[test]` `[audit]`
 - Use a named text style to set size, weight, line height and letter spacing together. `[review]`

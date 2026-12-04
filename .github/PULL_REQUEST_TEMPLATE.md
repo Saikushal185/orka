@@ -2,6 +2,8 @@
 
 Describe the problem and resulting behavior.
 
+Design tier: <!-- A, B or C, required when apps/mac/src changes; see docs/design-system/design-gate.md -->
+
 ## Verification
 
 List the checks run and any limits on verification.

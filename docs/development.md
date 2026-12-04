@@ -54,8 +54,7 @@ For an explicitly local annotation bundle, build the frontend with `npm run buil
 ### Run checks
 
 Settings recovery coverage lives in `tests/ui/settings-recovery.spec.ts`, alongside
-the existing Settings suite. The state audit in `docs/settings-state-audit.md`
-records the eight recovery fixes and four approved behavior decisions. Close and
+the existing Settings suite. Close and
 quit requests use the same Save/Discard/Stay guard as in-app navigation; ordinary
 drafts remain in memory rather than being stored across restarts. Browser reload
 uses the platform's unsaved-changes warning.

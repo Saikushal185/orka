@@ -25,7 +25,7 @@ npm run build
 npx playwright install chrome
 npm run test:ui
 cargo fmt --manifest-path apps/mac/src-tauri/Cargo.toml --check
-cargo test --locked --manifest-path apps/mac/src-tauri/Cargo.toml
+npm run native:test
 cargo clippy --locked --manifest-path apps/mac/src-tauri/Cargo.toml --all-targets -- -D warnings
 npm run licenses:check
 ```
