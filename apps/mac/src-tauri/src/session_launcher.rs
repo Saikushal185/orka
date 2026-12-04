@@ -430,8 +430,16 @@ fn revalidate(db: &Connection, scope: &Value, original: &Session) -> Result<()> 
     Ok(())
 }
 
-fn cli(tool: Tool, desktop: bool) -> Result<PathBuf> {
-    let binary = native::binary(tool.name())?;
+pub(crate) fn cli(tool: Tool, desktop: bool) -> Result<PathBuf> {
+    // An older OpenCode found first must not hide a supported one.
+    let supported = match tool {
+        Tool::OpenCode => crate::opencode_sessions::binary(),
+        _ => None,
+    };
+    let binary = match supported {
+        Some(binary) => binary,
+        None => native::binary(tool.name())?,
+    };
     if fs::metadata(&binary)
         .map_err(|e| e.to_string())?
         .permissions()
