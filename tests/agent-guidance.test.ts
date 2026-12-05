@@ -169,6 +169,12 @@ void test("lint suppressions stay at their reviewed baseline", () => {
 const migration =
   "Existing installs find their data and sign-in by these names. Ship a migration with the change and update this test.";
 
+function rustFunction(text: string, name: string) {
+  const start = text.indexOf(`pub fn ${name}(`);
+  assert.notEqual(start, -1, `profiles.rs no longer defines ${name}`);
+  return text.slice(start, text.indexOf("\n}\n", start));
+}
+
 void test("app, data and Keychain identifiers stay stable", () => {
   assert.equal(
     JSON.parse(read("apps/mac/src-tauri/tauri.conf.json")).identifier,
@@ -176,8 +182,15 @@ void test("app, data and Keychain identifiers stay stable", () => {
     migration,
   );
   const profiles = read("apps/mac/src-tauri/src/profiles.rs");
-  assert.match(profiles, /"com\.orka\.v1"\.into\(\)/, migration);
-  assert.match(profiles, /"com\.orka\.v1\.profile\.\{\}"/, migration);
+  for (const name of ["label", "credential_service"]) {
+    const body = rustFunction(profiles, name);
+    assert.match(body, /"com\.orka\.v1"\.into\(\)/, `${name}: ${migration}`);
+    assert.match(
+      body,
+      /"com\.orka\.v1\.profile\.\{\}"/,
+      `${name}: ${migration}`,
+    );
+  }
   assert.match(
     read("apps/mac/src-tauri/src/db.rs"),
     /\.join\("com\.orka\.v1"\)/,
@@ -191,13 +204,16 @@ void test("app, data and Keychain identifiers stay stable", () => {
 });
 
 const provenance =
-  /^(?:\/\/\/?|\/\*)\s*(?:eslint-|@ts-|prettier-ignore|global\s|<reference)|@license|SPDX-License|Copyright|\badapted\b|https?:\/\//i;
+  /^(?:\/\/\/?|\/\*)\s*(?:eslint-|@ts-|prettier-ignore|global\s|<reference)|@license|SPDX-License|Copyright|\badapted\b/i;
+const sourceLink = /^(?:\/\/|\/\*)\s*https?:\/\/\S+\s*(?:\*\/)?$/;
+const isProvenance = (comment: string) =>
+  provenance.test(comment) || sourceLink.test(comment.trim());
 
 function explanatoryComments(path: string, text: string) {
   if (path.endsWith(".css"))
     return [...text.matchAll(/\/\*[\s\S]*?\*\//g)]
       .map(([comment]) => comment)
-      .filter((comment) => !provenance.test(comment));
+      .filter((comment) => !isProvenance(comment));
   const file = ts.createSourceFile(
     path,
     text,
@@ -215,7 +231,7 @@ function explanatoryComments(path: string, text: string) {
     node.getChildren(file).forEach(visit);
   };
   visit(file);
-  return [...found.values()].filter((comment) => !provenance.test(comment));
+  return [...found.values()].filter((comment) => !isProvenance(comment));
 }
 
 void test("renderer code adds no explanatory comments", () => {
