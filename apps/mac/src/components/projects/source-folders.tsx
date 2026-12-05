@@ -122,6 +122,7 @@ export function SourceFolders({
                 className="source-folder-row"
                 key={candidate.path}
                 title={candidate.path}
+                data-disabled={busy || blocked || undefined}
               >
                 <input
                   type="checkbox"
