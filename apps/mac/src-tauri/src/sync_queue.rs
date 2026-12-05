@@ -1256,7 +1256,7 @@ mod tests {
         let down: Result<Outcome> = Err("503: Service unavailable".into());
         SyncQueue::enqueue(&db, "a", Priority::Local, "local", 0).unwrap();
         let mut now = 0;
-        while interval.retry(rows(&db)[0].attempts as u32) < interval.duration() {
+        while interval.retry(rows(&db)[0].attempts) < interval.duration() {
             now = rows(&db)[0].not_before;
             let job = SyncQueue::claim_next(&db, now, Some("a")).unwrap().unwrap();
             queue.settle(&db, job, &down, now, &interval).unwrap();
